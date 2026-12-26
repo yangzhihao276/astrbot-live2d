@@ -15,11 +15,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import inspect
 import logging
 import math
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -72,7 +73,7 @@ else:
 
 try:
     from astrbot.api import logger as astrbot_logger
-    from astrbot.api.event import AstrMessageEvent, filter
+    from astrbot.api.event import AstrMessageEvent, MessageChain, filter
     from astrbot.api.message_components import Image, Plain, Reply, Video
     from astrbot.api.star import Context, Star, register
 
@@ -175,12 +176,19 @@ except ImportError:  # 允许在离线开发/单测环境中安全导入本文�
         chain: list[Any] | None = None
         sender_id: Any = None
 
+    @dataclass
+    class MessageChain:  # type: ignore[no-redef]
+        """离线模式下的 MessageChain 消息链占位。"""
+
+        chain: list[Any] = field(default_factory=list)
+
 
 __all__ = [
     "IMAGE_DOWNLOAD_TIMEOUT_SEC",
     "LLM_TOOL_NAME",
     "Live2DPlugin",
     "MAX_DOWNLOAD_BYTES",
+    "MessageChain",
     "ParsedL2DCommand",
     "parse_l2d_args",
 ]
@@ -513,6 +521,44 @@ class Live2DPlugin(Star):
                     exc,
                 )
 
+    async def _sync_llm_tool_state_async(self) -> None:
+        ctx = self.context
+        if ctx is None:
+            return
+        if not self.plugin_config.enable_llm_tool:
+            deactivate_async = getattr(ctx, "deactivate_llm_tool_async", None)
+            if callable(deactivate_async):
+                try:
+                    await deactivate_async(LLM_TOOL_NAME)
+                except Exception as exc:
+                    astrbot_logger.debug(
+                        "deactivate_llm_tool_async(%s) skipped: %s",
+                        LLM_TOOL_NAME,
+                        exc,
+                    )
+                return
+            self._sync_llm_tool_state()
+            return
+
+        activate_async = getattr(ctx, "activate_llm_tool_async", None)
+        if callable(activate_async):
+            try:
+                await activate_async(LLM_TOOL_NAME)
+            except Exception as exc:
+                astrbot_logger.debug(
+                    "activate_llm_tool_async(%s) skipped: %s",
+                    LLM_TOOL_NAME,
+                    exc,
+                )
+            return
+
+        activate = getattr(ctx, "activate_llm_tool", None)
+        if callable(activate):
+            try:
+                activate(LLM_TOOL_NAME)
+            except Exception as exc:
+                astrbot_logger.debug("activate_llm_tool(%s) skipped: %s", LLM_TOOL_NAME, exc)
+
     def _sanitize_text(self, text: str) -> str:
         token = self.plugin_config.worker_token
         if token and token in text:
@@ -538,11 +584,13 @@ class Live2DPlugin(Star):
     async def initialize(self) -> None:
         """AstrBot 异步初始化钩子。"""
         await self.start_services()
+        await self._sync_llm_tool_state_async()
 
     @filter.on_astrbot_loaded()
     async def on_astrbot_loaded(self) -> None:
         """AstrBot 全量加载完成钩子（与 `initialize` 共用幂等启动逻辑）。"""
         await self.start_services()
+        await self._sync_llm_tool_state_async()
 
     async def terminate(self) -> None:
         """插件卸载时的幂等优雅停机钩子。"""
@@ -614,8 +662,6 @@ class Live2DPlugin(Star):
                 cleaned = raw.strip()
                 if cleaned and cleaned not in candidates:
                     candidates.append(cleaned)
-        if not candidates:
-            return None
 
         last_error: ImageValidationError | None = None
         for candidate in candidates:
@@ -638,6 +684,20 @@ class Live2DPlugin(Star):
             except ImageValidationError as exc:
                 last_error = exc
                 continue
+
+        convert_fn = getattr(component, "convert_to_file_path", None)
+        if callable(convert_fn):
+            try:
+                converted = convert_fn()
+                if inspect.isawaitable(converted):
+                    converted = await converted
+                if isinstance(converted, str | Path) and str(converted).strip():
+                    converted_path = Path(str(converted).strip())
+                    return await asyncio.to_thread(_read_local_file_limited, converted_path)
+            except ImageValidationError as exc:
+                last_error = exc
+            except Exception as exc:
+                astrbot_logger.debug("Image.convert_to_file_path() fallback failed: %s", exc)
 
         if last_error is not None:
             raise last_error
@@ -912,21 +972,66 @@ class Live2DPlugin(Star):
             astrbot_logger.error("Unexpected error in generate_live2d LLM tool: %s", exc)
             return self._format_error_message(exc)
 
+        platform_name = _get_platform_name(event)
+        components = self._build_media_components(result, platform_name)
+        send_fn = getattr(event, "send", None)
+        if not callable(send_fn):
+            astrbot_logger.error("Event object has no callable send() method for LLM tool.")
+            return "Live2D 动效已生成，但当前会话不支持直接发送媒体消息。"
+
+        used_url = any(
+            isinstance(comp, Image | Video) and bool(getattr(comp, "url", None))
+            for comp in components
+        )
+        try:
+            await send_fn(MessageChain(chain=components))
+        except Exception as exc:
+            sanitized_err = self._sanitize_text(str(exc))
+            can_fallback_file = (
+                platform_name in _QQ_OFFICIAL_PLATFORMS
+                and used_url
+                and await asyncio.to_thread(Path(result.file_path).is_file)
+            )
+            if not can_fallback_file:
+                astrbot_logger.error(
+                    "Failed to send media via MessageChain in generate_live2d: %s",
+                    sanitized_err,
+                )
+                return "Live2D 动效已生成，但发送媒体消息失败，请稍后重试。"
+
+            astrbot_logger.warning(
+                "Sending signed URL failed on platform '%s' (%s); retrying with local file.",
+                platform_name,
+                sanitized_err,
+            )
+            fallback_components: list[Any] = []
+            if result.engine == EngineKind.LOCAL_25D and result.fallback_reason:
+                fallback_components.append(Plain(_format_fallback_notice(result.fallback_reason)))
+            is_mp4 = result.output_format == OutputFormat.MP4
+            fallback_components.append(
+                Video.fromFileSystem(result.file_path)
+                if is_mp4
+                else Image.fromFileSystem(result.file_path)
+            )
+            try:
+                await send_fn(MessageChain(chain=fallback_components))
+            except Exception as retry_exc:
+                astrbot_logger.error(
+                    "Fallback local file send failed in generate_live2d: %s",
+                    self._sanitize_text(str(retry_exc)),
+                )
+                return "Live2D 动效已生成，但发送媒体消息失败，请稍后重试。"
+
         engine_label = (
             "Colab LivePortrait GPU"
             if result.engine == EngineKind.COLAB_LIVEPORTRAIT
             else "本地 2.5D CPU"
         )
         summary_parts = [
-            f"已生成 Live2D 动效（引擎：{engine_label}，动作：{norm_motion}，"
+            f"已成功生成并直接发送 Live2D 动效（引擎：{engine_label}，动作：{norm_motion}，"
             f"格式：{result.output_format.value.upper()}）。"
         ]
         if result.engine == EngineKind.LOCAL_25D and result.fallback_reason:
             summary_parts.append(_format_fallback_notice(result.fallback_reason))
-
-        signed_url = self._build_signed_media_url(result)
-        if signed_url is not None:
-            summary_parts.append(f"链接：{signed_url}")
-        else:
-            summary_parts.append(f"本地文件：{result.file_path}")
+        summary_parts.append("请直接简短回应用户，无需复述链接。")
         return self._sanitize_text(" ".join(summary_parts))

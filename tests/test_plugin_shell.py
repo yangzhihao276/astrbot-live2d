@@ -31,6 +31,7 @@ from main import (
     LLM_TOOL_NAME,
     Image,
     Live2DPlugin,
+    MessageChain,
     ParsedL2DCommand,
     Plain,
     Reply,
@@ -92,6 +93,24 @@ class FakeContextWithManager:
         return self.manager
 
 
+class FakeAsyncContext:
+    """模拟 AstrBot v4.30+ Context（支持 async activate/deactivate_llm_tool_async）。"""
+
+    def __init__(self) -> None:
+        self.deactivated_sync: list[str] = []
+        self.deactivated_async: list[str] = []
+        self.activated_async: list[str] = []
+
+    def deactivate_llm_tool(self, name: str) -> None:
+        self.deactivated_sync.append(name)
+
+    async def deactivate_llm_tool_async(self, name: str) -> None:
+        self.deactivated_async.append(name)
+
+    async def activate_llm_tool_async(self, name: str) -> None:
+        self.activated_async.append(name)
+
+
 class FakeEvent:
     """模拟 AstrBot AstrMessageEvent。"""
 
@@ -102,11 +121,14 @@ class FakeEvent:
         *,
         sender_id: str = "user_1001",
         platform: str = "aiocqhttp",
+        send_errors: list[Exception] | None = None,
     ) -> None:
         self.message_str = message_str
         self._messages = list(messages or [])
         self._sender_id = sender_id
         self._platform = platform
+        self.sent_messages: list[Any] = []
+        self._send_errors = list(send_errors or [])
 
     def get_message_str(self) -> str:
         return self.message_str
@@ -125,6 +147,11 @@ class FakeEvent:
 
     def chain_result(self, components: list[Any]) -> FakeResult:
         return FakeResult(kind="chain", content=list(components))
+
+    async def send(self, message: Any) -> None:
+        if self._send_errors:
+            raise self._send_errors.pop(0)
+        self.sent_messages.append(message)
 
 
 class RecordingLocalEngine:
@@ -677,7 +704,7 @@ async def test_llm_tool_disabled_and_enabled(tmp_path: Path) -> None:
     assert plugin_off_mgr.llm_tool_enabled is False
     assert ctx2.manager.removed_tools == [LLM_TOOL_NAME]
 
-    # C) Enabled triggers generation and returns signed URL without leaking token
+    # C) Enabled sends media via MessageChain and returns sanitized summary without URL/path/token
     ctx3 = FakeContext()
     plugin_on, engine_on = _build_plugin(
         tmp_path / "tool_on",
@@ -695,9 +722,111 @@ async def test_llm_tool_disabled_and_enabled(tmp_path: Path) -> None:
     assert len(engine_on.calls) == 1
     assert engine_on.calls[0]["motion"] == MotionPreset.WINK
     assert engine_on.calls[0]["output_format"] == OutputFormat.GIF
-    assert "已生成 Live2D 动效" in ok_msg
-    assert f"{TEST_PUBLIC_BASE}/media/" in ok_msg
+    assert len(ev.sent_messages) == 1
+    sent_chain = ev.sent_messages[0]
+    assert isinstance(sent_chain, MessageChain)
+    media_items = [c for c in sent_chain.chain if isinstance(c, Image | Video)]
+    assert len(media_items) == 1
+    assert isinstance(media_items[0], Image)
+    assert media_items[0].url is not None
+    assert f"{TEST_PUBLIC_BASE}/media/" in media_items[0].url
+    assert TEST_TOKEN not in media_items[0].url
+
+    assert "已成功生成并直接发送 Live2D 动效" in ok_msg
+    assert "http://" not in ok_msg
+    assert "https://" not in ok_msg
     assert TEST_TOKEN not in ok_msg
+    assert str(tmp_path) not in ok_msg
+
+
+async def test_llm_tool_qq_official_url_failure_falls_back_to_local_file(tmp_path: Path) -> None:
+    png_bytes = _make_png_bytes()
+    img_path = tmp_path / "src.png"
+    img_path.write_bytes(png_bytes)
+    ev = FakeEvent(
+        messages=[Image.fromFileSystem(img_path)],
+        platform="qq_official",
+        send_errors=[RuntimeError(f"qq url fetch failed token={TEST_TOKEN}")],
+    )
+
+    plugin, _ = _build_plugin(tmp_path / "tool_fallback", enable_llm_tool=True)
+    msg = await plugin.generate_live2d(ev, motion="nod", output_format="mp4", force_local=True)
+
+    assert len(ev.sent_messages) == 1
+    sent_chain = ev.sent_messages[0]
+    assert isinstance(sent_chain, MessageChain)
+    video_items = [c for c in sent_chain.chain if isinstance(c, Video)]
+    assert len(video_items) == 1
+    assert video_items[0].url is None
+    assert video_items[0].file is not None
+    assert Path(video_items[0].file).is_file()
+    assert "已成功生成并直接发送 Live2D 动效" in msg
+    assert "http://" not in msg
+    assert "https://" not in msg
+    assert TEST_TOKEN not in msg
+    assert video_items[0].file not in msg
+
+
+async def test_initialize_and_on_loaded_sync_llm_tool_async(tmp_path: Path) -> None:
+    # A) enable_llm_tool=False triggers deactivate_llm_tool_async in initialize & on_astrbot_loaded
+    port_off = _find_free_loopback_port()
+    ctx_off = FakeAsyncContext()
+    plugin_off, _ = _build_plugin(
+        tmp_path / "async_off",
+        context=ctx_off,
+        enable_llm_tool=False,
+        worker_bind_port=port_off,
+    )
+    try:
+        await plugin_off.initialize()
+        assert ctx_off.deactivated_async == [LLM_TOOL_NAME]
+        assert ctx_off.activated_async == []
+        await plugin_off.on_astrbot_loaded()
+        assert ctx_off.deactivated_async == [LLM_TOOL_NAME, LLM_TOOL_NAME]
+    finally:
+        await plugin_off.terminate()
+
+    # B) enable_llm_tool=True triggers activate_llm_tool_async in initialize & on_astrbot_loaded
+    port_on = _find_free_loopback_port()
+    ctx_on = FakeAsyncContext()
+    plugin_on, _ = _build_plugin(
+        tmp_path / "async_on",
+        context=ctx_on,
+        enable_llm_tool=True,
+        worker_bind_port=port_on,
+    )
+    try:
+        await plugin_on.initialize()
+        assert ctx_on.activated_async == [LLM_TOOL_NAME]
+        assert ctx_on.deactivated_async == []
+        await plugin_on.on_astrbot_loaded()
+        assert ctx_on.activated_async == [LLM_TOOL_NAME, LLM_TOOL_NAME]
+    finally:
+        await plugin_on.terminate()
+
+
+async def test_extract_image_convert_to_file_path_fallback(tmp_path: Path) -> None:
+    png_bytes = _make_png_bytes((20, 180, 90), size=24)
+    img_path = tmp_path / "converted.png"
+    img_path.write_bytes(png_bytes)
+
+    class AsyncConvertImage(Image):
+        async def convert_to_file_path(self) -> str:
+            return str(img_path)
+
+    class SyncConvertImage(Image):
+        def convert_to_file_path(self) -> Path:
+            return img_path
+
+    plugin, _ = _build_plugin(tmp_path / "convert_fallback")
+
+    ev_async = FakeEvent(messages=[AsyncConvertImage(file="missing_ref_id")])
+    extracted_async = await plugin.extract_event_image(ev_async)
+    assert extracted_async == png_bytes
+
+    ev_sync = FakeEvent(messages=[SyncConvertImage()])
+    extracted_sync = await plugin.extract_event_image(ev_sync)
+    assert extracted_sync == png_bytes
 
 
 # ------------------------------------------------------------------
