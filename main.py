@@ -144,7 +144,7 @@ except ImportError:  # 允许在离线开发/单测环境中安全导入本文�
 
         @classmethod
         def fromURL(cls, url: str) -> Image:  # noqa: N802
-            return cls(url=url)
+            return cls(file=url, url=url)
 
         @classmethod
         def fromFileSystem(cls, path: str | Path) -> Image:  # noqa: N802
@@ -161,7 +161,7 @@ except ImportError:  # 允许在离线开发/单测环境中安全导入本文�
 
         @classmethod
         def fromURL(cls, url: str) -> Video:  # noqa: N802
-            return cls(url=url)
+            return cls(file=url, url=url)
 
         @classmethod
         def fromFileSystem(cls, path: str | Path) -> Video:  # noqa: N802
@@ -402,6 +402,17 @@ def _file_uri_to_path(uri: str) -> Path:
     if parsed.netloc and parsed.netloc.lower() != "localhost":
         raw_path = f"//{parsed.netloc}{raw_path}"
     return Path(raw_path)
+
+
+def _component_uses_remote_url(comp: Any) -> bool:
+    """判断媒体组件是否携带远程 HTTP(S) URL（兼容 AstrBot v4 仅写入 `.file` 的行为）。"""
+    if not isinstance(comp, Image | Video):
+        return False
+    for attr in ("url", "file"):
+        value = getattr(comp, attr, None)
+        if isinstance(value, str) and value.strip().lower().startswith(("http://", "https://")):
+            return True
+    return False
 
 
 def _format_fallback_notice(reason: str) -> str:
@@ -979,10 +990,7 @@ class Live2DPlugin(Star):
             astrbot_logger.error("Event object has no callable send() method for LLM tool.")
             return "Live2D 动效已生成，但当前会话不支持直接发送媒体消息。"
 
-        used_url = any(
-            isinstance(comp, Image | Video) and bool(getattr(comp, "url", None))
-            for comp in components
-        )
+        used_url = any(_component_uses_remote_url(comp) for comp in components)
         try:
             await send_fn(MessageChain(chain=components))
         except Exception as exc:

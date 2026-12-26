@@ -767,6 +767,53 @@ async def test_llm_tool_qq_official_url_failure_falls_back_to_local_file(tmp_pat
     assert video_items[0].file not in msg
 
 
+async def test_llm_tool_qq_official_file_only_url_retries_with_local_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归测试：模拟真实 AstrBot v4.30+ Video.fromURL 仅写 `.file` 而 `.url == ""`。"""
+    png_bytes = _make_png_bytes()
+    img_path = tmp_path / "src.png"
+    img_path.write_bytes(png_bytes)
+
+    def _astrbot_v4_from_url(url: str) -> Video:
+        return Video(file=url, url="")
+
+    monkeypatch.setattr(plugin_main.Video, "fromURL", staticmethod(_astrbot_v4_from_url))
+
+    ev = FakeEvent(messages=[Image.fromFileSystem(img_path)], platform="qq_official")
+    attempts: list[MessageChain] = []
+
+    async def _recording_send(message: Any) -> None:
+        attempts.append(message)
+        if len(attempts) == 1:
+            raise RuntimeError(f"qq remote video rejected token={TEST_TOKEN}")
+
+    ev.send = _recording_send  # type: ignore[method-assign]
+
+    plugin, _ = _build_plugin(tmp_path / "tool_v4_file_url_retry", enable_llm_tool=True)
+    msg = await plugin.generate_live2d(ev, motion="idle", output_format="mp4", force_local=True)
+
+    assert len(attempts) == 2
+    first_videos = [c for c in attempts[0].chain if isinstance(c, Video)]
+    assert len(first_videos) == 1
+    assert first_videos[0].url == ""
+    assert first_videos[0].file is not None
+    assert first_videos[0].file.startswith(f"{TEST_PUBLIC_BASE}/media/")
+
+    retry_videos = [c for c in attempts[1].chain if isinstance(c, Video)]
+    assert len(retry_videos) == 1
+    assert retry_videos[0].file is not None
+    assert not retry_videos[0].file.startswith(("http://", "https://"))
+    assert Path(retry_videos[0].file).is_file()
+
+    assert "已成功生成并直接发送 Live2D 动效" in msg
+    assert "http://" not in msg
+    assert "https://" not in msg
+    assert TEST_TOKEN not in msg
+    assert retry_videos[0].file not in msg
+
+
 async def test_initialize_and_on_loaded_sync_llm_tool_async(tmp_path: Path) -> None:
     # A) enable_llm_tool=False triggers deactivate_llm_tool_async in initialize & on_astrbot_loaded
     port_off = _find_free_loopback_port()
