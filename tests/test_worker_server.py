@@ -553,3 +553,50 @@ async def test_result_empty_body_and_cancelled_stream_cleanup_part_files(
         await asyncio.wait_for(submit_coro, timeout=1.0)
 
     await qm.close()
+
+
+async def test_task_fail_endpoint_logs_warning_without_token(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    _, qm, _, _, server = _build_stack(tmp_path, enable_local_fallback=True)
+    caplog.set_level(logging.WARNING, logger="astrbot_live2d.worker_server")
+
+    async with TestClient(TestServer(server.create_app())) as client:
+        await client.post(
+            "/worker/heartbeat",
+            headers=_auth_headers(),
+            json={"worker_id": "colab-pro-01", "status": "ready"},
+        )
+        submit_coro = asyncio.create_task(qm.submit_task("user_fail_log", SYNTHETIC_PNG))
+        poll_resp = await client.post(
+            "/worker/poll",
+            headers=_auth_headers(),
+            json={"worker_id": "colab-pro-01", "timeout_sec": 2},
+        )
+        task_id = (await poll_resp.json())["task_id"]
+
+        fail_resp = await client.post(
+            f"/worker/tasks/{task_id}/fail",
+            headers=_auth_headers(),
+            json={
+                "error_code": WorkerErrorCode.INFERENCE_FAILED.value,
+                "message": f"cold read timeout token={TEST_TOKEN}",
+                "fallback_recommended": True,
+            },
+        )
+        assert fail_resp.status == 200
+        await asyncio.wait_for(submit_coro, timeout=1.0)
+
+    await qm.close()
+
+    warning_logs = [
+        rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING
+    ]
+    assert any(
+        task_id in msg and WorkerErrorCode.INFERENCE_FAILED.value in msg
+        for msg in warning_logs
+    )
+    assert all(TEST_TOKEN not in msg for msg in warning_logs)

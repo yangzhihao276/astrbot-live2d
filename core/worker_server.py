@@ -589,6 +589,17 @@ class WorkerHttpServer:
         except TaskStateError as exc:
             return _error_response(exc.status_code, exc.error_code, exc.message)
 
+        safe_message = message_raw
+        if self.config.worker_token and self.config.worker_token in safe_message:
+            safe_message = safe_message.replace(self.config.worker_token, "***")
+        logger.warning(
+            "Worker reported failure for task_id=%s error_code=%s fallback_triggered=%s message=%s",
+            task_id,
+            error_code_raw,
+            fallback_triggered,
+            safe_message[:300],
+        )
+
         return web.json_response(
             {
                 "ok": True,

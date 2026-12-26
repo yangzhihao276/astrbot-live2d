@@ -692,6 +692,7 @@ def test_colab_notebook_nbformat4_and_compliance() -> None:
 
     all_code = "\n".join("".join(cell["source"]) for cell in code_cells)
     assert "/content/drive/MyDrive/astrbot_live2d" in all_code
+    assert "/content/liveportrait_local" in all_code
     assert "google.colab" in all_code and "userdata" in all_code
     assert "L2D_API_BASE" in all_code
     assert "WORKER_TOKEN" in all_code
@@ -845,3 +846,49 @@ def test_liveportrait_cli_engine_builds_anime_motion_args(tmp_path: Path) -> Non
     assert region_n_mp4 == "pose"
     assert mult_n_mp4 == pytest.approx(0.85)
     assert cmd_nod_mp4[cmd_nod_mp4.index("--animation_region") + 1] == "pose"
+    assert engine.subprocess_timeout_sec == pytest.approx(85.0)
+
+
+async def test_worker_failure_logs_warning_without_token(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = _FakeClock()
+    drive_root = tmp_path / "drive"
+    _cfg, _storage, _signer, _local_engine, qm, server = _make_server_stack(
+        tmp_path, clock=clock, enable_local_fallback=True
+    )
+    mock_gpu = _MockLivePortraitEngine(
+        error=InferenceFailedError(f"Subprocess timed out token={_TEST_TOKEN}")
+    )
+
+    caplog.set_level(logging.WARNING, logger="astrbot_live2d.colab_worker")
+    async with TestServer(server.create_app()) as test_server:
+        base_url = str(test_server.make_url("")).rstrip("/")
+        worker = LivePortraitWorker(
+            _make_worker_config(base_url, drive_root),
+            engine=mock_gpu,
+            time_fn=clock.now,
+            gpu_probe_fn=lambda: ("Tesla T4", 4096, ["liveportrait_anime"]),
+            cuda_cleanup_fn=lambda: None,
+        )
+        worker_task = asyncio.create_task(worker.run())
+        try:
+            await _wait_until(lambda: qm.is_worker_online())
+            result = await qm.submit_task(
+                "user-warn",
+                _make_sample_png(),
+                motion=MotionPreset.IDLE,
+                output_format=OutputFormat.MP4,
+            )
+            assert result.engine == EngineKind.LOCAL_25D
+        finally:
+            worker.request_stop()
+            await asyncio.wait_for(worker_task, timeout=3.0)
+            await qm.close()
+
+    warning_logs = [
+        rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING
+    ]
+    assert any("ERR_INFERENCE_FAILED" in msg and "failed" in msg for msg in warning_logs)
+    assert all(_TEST_TOKEN not in msg for msg in warning_logs)

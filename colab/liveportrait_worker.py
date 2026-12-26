@@ -662,7 +662,7 @@ class LivePortraitCliEngine:
         drive_root: Path | str,
         *,
         liveportrait_dir: Path | str | None = None,
-        subprocess_timeout_sec: float = 80.0,
+        subprocess_timeout_sec: float = 85.0,
     ) -> None:
         self.drive_root = Path(drive_root)
         env_dir = os.environ.get("LIVEPORTRAIT_DIR", "").strip()
@@ -1403,6 +1403,17 @@ class LivePortraitWorker:
         except WorkerInferenceError as exc:
             await self._safe_cuda_cleanup()
             cleaned = True
+            safe_msg = exc.message
+            if self.config.worker_token and self.config.worker_token in safe_msg:
+                safe_msg = safe_msg.replace(self.config.worker_token, _MASKED_SECRET)
+            logger.warning(
+                "Task %s failed (%s, motion=%s, template=%s): %s",
+                task_id,
+                exc.error_code,
+                motion,
+                template_label,
+                safe_msg[:300],
+            )
             await self._report_fail(
                 task_id,
                 error_code=exc.error_code,
@@ -1412,10 +1423,22 @@ class LivePortraitWorker:
         except Exception as exc:
             await self._safe_cuda_cleanup()
             cleaned = True
+            raw_msg = f"Unexpected worker error: {exc}"
+            safe_msg = raw_msg
+            if self.config.worker_token and self.config.worker_token in safe_msg:
+                safe_msg = safe_msg.replace(self.config.worker_token, _MASKED_SECRET)
+            logger.warning(
+                "Task %s failed (%s, motion=%s, template=%s): %s",
+                task_id,
+                ERR_INFERENCE_FAILED,
+                motion,
+                template_label,
+                safe_msg[:300],
+            )
             await self._report_fail(
                 task_id,
                 error_code=ERR_INFERENCE_FAILED,
-                message=f"Unexpected worker error: {exc}",
+                message=raw_msg,
                 fallback_recommended=True,
             )
         finally:
