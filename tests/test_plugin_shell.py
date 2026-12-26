@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
+import importlib.util
 import io
+import keyword
 import logging
 import socket
+import sys
 import time
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 import pytest
+import yaml
 from PIL import Image as PILImage
 
 import main as plugin_main
@@ -769,3 +775,112 @@ async def test_gpu_success_no_fallback_notice(tmp_path: Path) -> None:
     assert isinstance(res[0].content[0], Video)
     assert res[0].content[0].url is not None
     assert TEST_TOKEN not in res[0].content[0].url
+
+
+# ------------------------------------------------------------------
+# 回归测试：AstrBot v4 StarManager 插件标识与包内相对导入兼容性
+# ------------------------------------------------------------------
+def test_metadata_name_is_valid_python_identifier() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    metadata = yaml.safe_load((repo_root / "metadata.yaml").read_text(encoding="utf-8"))
+    plugin_name = metadata["name"]
+
+    assert isinstance(plugin_name, str)
+    assert plugin_name == "astrbot_plugin_live2d"
+    assert plugin_name.isidentifier()
+    assert not keyword.iskeyword(plugin_name)
+    assert metadata["author"] == "yangzhihao276"
+    assert metadata["repo"] == "https://github.com/yangzhihao276/astrbot-live2d"
+
+    # 确认 main.py @register 的插件名与 metadata.yaml 严格一致
+    tree = ast.parse((repo_root / "main.py").read_text(encoding="utf-8"))
+    register_names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "Live2DPlugin":
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Name)
+                    and dec.func.id == "register"
+                    and dec.args
+                    and isinstance(dec.args[0], ast.Constant)
+                    and isinstance(dec.args[0].value, str)
+                ):
+                    register_names.append(dec.args[0].value)
+    assert register_names == [plugin_name]
+
+
+def test_package_import_isolates_core_from_top_level_sentinel(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    pkg_name = "data.plugins.astrbot_plugin_live2d"
+    main_mod_name = f"{pkg_name}.main"
+    core_pkg_name = f"{pkg_name}.core"
+
+    # 保存并隔离现有 sys.modules 中的顶层 core* 与目标包命名空间
+    saved_modules: dict[str, types.ModuleType | None] = {}
+    keys_to_clear = [
+        name
+        for name in list(sys.modules)
+        if name == "core"
+        or name.startswith("core.")
+        or name in {"data", "data.plugins", pkg_name}
+        or name.startswith(f"{pkg_name}.")
+    ]
+    for key in keys_to_clear:
+        saved_modules[key] = sys.modules.pop(key, None)
+
+    sentinel_core = types.ModuleType("core")
+    sentinel_core.__sentinel__ = True  # type: ignore[attr-defined]
+    sys.modules["core"] = sentinel_core
+
+    try:
+        # 构造模拟 AstrBot 的多层包命名空间：data.plugins.astrbot_plugin_live2d
+        data_pkg = types.ModuleType("data")
+        data_pkg.__path__ = []
+        plugins_pkg = types.ModuleType("data.plugins")
+        plugins_pkg.__path__ = []
+        plugin_pkg = types.ModuleType(pkg_name)
+        plugin_pkg.__path__ = [str(repo_root)]
+        sys.modules["data"] = data_pkg
+        sys.modules["data.plugins"] = plugins_pkg
+        sys.modules[pkg_name] = plugin_pkg
+
+        spec = importlib.util.spec_from_file_location(main_mod_name, repo_root / "main.py")
+        assert spec is not None and spec.loader is not None
+        loaded_main = importlib.util.module_from_spec(spec)
+        sys.modules[main_mod_name] = loaded_main
+        spec.loader.exec_module(loaded_main)
+
+        # 验证已加载包内独立的 .core 子模块，且未被顶层 core 哨兵污染
+        assert core_pkg_name in sys.modules
+        assert f"{core_pkg_name}.config" in sys.modules
+        assert f"{core_pkg_name}.worker_server" in sys.modules
+        assert sys.modules["core"] is sentinel_core
+        assert loaded_main.PluginConfig.__module__ == f"{core_pkg_name}.config"
+        assert loaded_main.WorkerHttpServer.__module__ == f"{core_pkg_name}.worker_server"
+
+        # 确认在包路径加载模式下可正常实例化 Live2DPlugin
+        plugin_instance = loaded_main.Live2DPlugin(
+            context=FakeContext(),
+            config={
+                "worker_token": TEST_TOKEN,
+                "public_base_url": TEST_PUBLIC_BASE,
+                "enable_local_fallback": True,
+                "enable_llm_tool": False,
+            },
+            storage_dir=tmp_path / "pkg_import_storage",
+        )
+        assert plugin_instance.plugin_config.worker_token == TEST_TOKEN
+        assert plugin_instance.plugin_config.worker_bind_host == "127.0.0.1"
+    finally:
+        for name in list(sys.modules):
+            if (
+                name == "core"
+                or name.startswith("core.")
+                or name in {"data", "data.plugins", pkg_name}
+                or name.startswith(f"{pkg_name}.")
+            ):
+                sys.modules.pop(name, None)
+        for key, mod in saved_modules.items():
+            if mod is not None:
+                sys.modules[key] = mod

@@ -27,26 +27,48 @@ from urllib.request import url2pathname
 
 import aiohttp
 
-from core.config import PluginConfig
-from core.local_engine import Local25DEngine, LocalRenderOptions
-from core.media_utils import (
-    MAX_UPLOAD_BYTES,
-    FFmpegEncodingError,
-    FFmpegNotFoundError,
-    ImageValidationError,
-    MediaProcessor,
-    MediaSigner,
-    TempStorageCleaner,
-)
-from core.models import EngineKind, MotionPreset, OutputFormat, RenderResult, WorkerErrorCode
-from core.queue_manager import (
-    CooldownActiveError,
-    GpuUnavailableError,
-    QueueManager,
-    QuotaExceededError,
-    TaskExecutionError,
-)
-from core.worker_server import WorkerHttpServer
+if __package__:
+    from .core.config import PluginConfig
+    from .core.local_engine import Local25DEngine, LocalRenderOptions
+    from .core.media_utils import (
+        MAX_UPLOAD_BYTES,
+        FFmpegEncodingError,
+        FFmpegNotFoundError,
+        ImageValidationError,
+        MediaProcessor,
+        MediaSigner,
+        TempStorageCleaner,
+    )
+    from .core.models import EngineKind, MotionPreset, OutputFormat, RenderResult, WorkerErrorCode
+    from .core.queue_manager import (
+        CooldownActiveError,
+        GpuUnavailableError,
+        QueueManager,
+        QuotaExceededError,
+        TaskExecutionError,
+    )
+    from .core.worker_server import WorkerHttpServer
+else:
+    from core.config import PluginConfig
+    from core.local_engine import Local25DEngine, LocalRenderOptions
+    from core.media_utils import (
+        MAX_UPLOAD_BYTES,
+        FFmpegEncodingError,
+        FFmpegNotFoundError,
+        ImageValidationError,
+        MediaProcessor,
+        MediaSigner,
+        TempStorageCleaner,
+    )
+    from core.models import EngineKind, MotionPreset, OutputFormat, RenderResult, WorkerErrorCode
+    from core.queue_manager import (
+        CooldownActiveError,
+        GpuUnavailableError,
+        QueueManager,
+        QuotaExceededError,
+        TaskExecutionError,
+    )
+    from core.worker_server import WorkerHttpServer
 
 try:
     from astrbot.api import logger as astrbot_logger
@@ -397,7 +419,7 @@ def _resolve_default_storage_dir(storage_dir: Path | str | None) -> Path:
 
 
 @register(
-    "astrbot-live2d",
+    "astrbot_plugin_live2d",
     "yangzhihao276",
     "图片转 Live2D 动效插件（Colab Pro LivePortrait 主引擎 + 4C4G 本地 2.5D 自动降级）",
     "0.1.0",

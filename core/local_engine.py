@@ -31,8 +31,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from core.media_utils import MediaProcessor
-from core.models import MotionPreset, OutputFormat
+from .media_utils import MediaProcessor
+from .models import MotionPreset, OutputFormat
 
 __all__ = [
     "Local25DEngine",

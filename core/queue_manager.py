@@ -24,10 +24,10 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from core.config import PluginConfig
-from core.local_engine import LocalRenderOptions
-from core.media_utils import MediaProcessor, MediaSigner, TempStorageCleaner
-from core.models import (
+from .config import PluginConfig
+from .local_engine import LocalRenderOptions
+from .media_utils import MediaProcessor, MediaSigner, TempStorageCleaner
+from .models import (
     EngineKind,
     MotionPreset,
     OutputFormat,

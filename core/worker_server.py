@@ -29,10 +29,10 @@ from typing import Any
 
 from aiohttp import web
 
-from core.config import PluginConfig
-from core.media_utils import MAX_UPLOAD_BYTES, MediaSigner, TempStorageCleaner
-from core.models import OutputFormat, WorkerErrorCode
-from core.queue_manager import QueueManager, TaskStateError
+from .config import PluginConfig
+from .media_utils import MAX_UPLOAD_BYTES, MediaSigner, TempStorageCleaner
+from .models import OutputFormat, WorkerErrorCode
+from .queue_manager import QueueManager, TaskStateError
 
 __all__ = [
     "MAX_JSON_BODY_BYTES",

@@ -27,7 +27,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from core.models import MediaRecord, OutputFormat, WorkerErrorCode
+from .models import MediaRecord, OutputFormat, WorkerErrorCode
 
 __all__ = [
     "ALLOWED_IMAGE_FORMATS",
