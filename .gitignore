@@ -1,0 +1,52 @@
+# Python environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test & lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local secrets & environment overrides
+.env
+.env.*
+!.env.example
+*.local.*
+Caddyfile.local
+*.pem
+*.key
+
+# Runtime data, temp files & generated outputs
+data/
+tmp/
+outputs/
+logs/
+*.log
+
+# Media artifacts & model weights (cached in Google Drive / runtime dirs)
+*.mp4
+*.gif
+*.mov
+*.avi
+*.webp
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.ckpt
+*.bin
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

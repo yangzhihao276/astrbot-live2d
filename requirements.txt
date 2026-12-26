@@ -1,0 +1,10 @@
+# 4C4G 服务器端 AstrBot 插件轻量化依赖
+# 注意：严禁在此处引入 torch / torchvision / onnxruntime-gpu 等重型深度学习框架！
+# GPU 推理（LivePortrait 动漫模式）运行在 Colab Pro 侧；本地降级引擎仅依赖纯 CPU 轻量库。
+# 系统级依赖：宿主机需安装 ffmpeg（运行时将强制限制 -threads 2）。
+
+aiohttp>=3.9,<4.0
+Pillow>=10.0
+numpy>=1.26,<3.0
+opencv-python-headless>=4.9,<5.0
+PyYAML>=6.0,<7.0

@@ -1,0 +1,96 @@
+{
+  "worker_bind_host": {
+    "description": "本地 Worker/媒体 HTTP 服务监听地址",
+    "type": "string",
+    "default": "127.0.0.1",
+    "hint": "安全起见请保持 127.0.0.1，仅允许通过宿主机 Caddy 反代对外暴露，禁止直接监听公网网卡。"
+  },
+  "worker_bind_port": {
+    "description": "本地 Worker/媒体 HTTP 服务监听端口",
+    "type": "int",
+    "default": 6190,
+    "hint": "默认 6190，需与 Caddyfile 中 handle_path /_l2d_api/* 的 reverse_proxy 目标端口保持一致。"
+  },
+  "public_base_url": {
+    "description": "对外可访问的插件 API 根地址（无尾斜杠）",
+    "type": "string",
+    "default": "",
+    "hint": "请填写经 Caddy 方式 A 反代后的完整 HTTPS 地址，例如：https://<ASTRBOT_DOMAIN>/_l2d_api，用于下发 QQ 官方机器人短期签名媒体链接。"
+  },
+  "worker_token": {
+    "description": "Colab Worker 反向连接鉴权令牌",
+    "type": "string",
+    "default": "",
+    "hint": "请设置高强度随机字符串（至少 32 位），并与 Colab 端环境变量 WORKER_TOKEN 保持一致；同时用于派生媒体链接签名密钥。"
+  },
+  "heartbeat_timeout_sec": {
+    "description": "Colab Worker 心跳超时判定秒数",
+    "type": "int",
+    "default": 30,
+    "hint": "超过该秒数未收到 Worker 心跳时判定 GPU 离线，自动切换至本地 2.5D 引擎（若已启用降级）。"
+  },
+  "gpu_task_timeout_sec": {
+    "description": "Colab GPU 单任务最大等待超时秒数",
+    "type": "int",
+    "default": 90,
+    "hint": "任务派发至 Colab 后超过此时间未回传结果则视为超时并触发降级或报错。"
+  },
+  "enable_local_fallback": {
+    "description": "是否启用 4C4G 纯本地 CPU 2.5D 自动降级引擎",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，当 Colab 离线、心跳超时或 GPU 推理异常（如无法检测人脸）时，无缝降级为本地 2.5D 动效。"
+  },
+  "local_enable_matting": {
+    "description": "本地 2.5D 引擎是否启用轻量前景分离",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭以严格控制 4C4G CPU 耗时与内存峰值；开启后可在简单背景立绘上增强 2.5D 视差层次。"
+  },
+  "default_output_format": {
+    "description": "默认输出动图格式",
+    "type": "string",
+    "default": "mp4",
+    "options": [
+      "mp4",
+      "gif"
+    ],
+    "hint": "推荐使用 mp4（体积小、画质高且循环流畅）；用户也可通过指令参数临时指定 gif。"
+  },
+  "max_image_side": {
+    "description": "输入图像最长边缩放上限（像素）",
+    "type": "int",
+    "default": 720,
+    "hint": "大图会先等比缩放至该上限内，兼顾画质、带宽传输速度与 4C4G 内存安全（峰值 < 350MB）。"
+  },
+  "ffmpeg_threads": {
+    "description": "FFmpeg 编码线程数限制",
+    "type": "int",
+    "default": 2,
+    "hint": "4C4G 服务器建议固定为 2，避免视频编码打满宿主机 CPU 影响 AstrBot 正常响应。"
+  },
+  "user_cooldown_sec": {
+    "description": "单用户指令调用冷却时间（秒）",
+    "type": "int",
+    "default": 30,
+    "hint": "防止恶意刷屏触发频繁视频渲染；设为 0 表示不限制冷却。"
+  },
+  "daily_limit_per_user": {
+    "description": "单用户每日最大生成次数",
+    "type": "int",
+    "default": 10,
+    "hint": "按自然日统计，用于保护服务器算力与 Colab Compute Units 配额；设为 0 表示不限制。"
+  },
+  "temp_file_ttl_sec": {
+    "description": "临时输入与生成媒体文件的保留时长（秒）",
+    "type": "int",
+    "default": 1800,
+    "hint": "超过该时长的文件将由后台清理任务自动删除，默认 1800 秒（30 分钟）。"
+  },
+  "enable_llm_tool": {
+    "description": "是否向 AstrBot 对话模型注册 Live2D 生成工具（LLM Tool）",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭，仅通过显式指令 /l2d 触发；开启后 LLM 可在合适对话场景下自动调用本插件。"
+  }
+}

@@ -1,0 +1,6 @@
+name: astrbot-live2d
+display_name: AstrBot Live2D 动图引擎
+desc: 将图片转换为循环 Live2D 风格动效（MP4/GIF），支持 Colab Pro LivePortrait 反向连接主引擎与 4C4G 纯本地 CPU 2.5D 自动降级。
+version: 0.1.0
+author: yangzhihao276
+repo: https://github.com/yangzhihao276/astrbot-live2d
