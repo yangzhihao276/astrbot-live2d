@@ -1,7 +1,7 @@
 """插件配置加载、校验与脱敏序列化（Wave 1）。
 
 职责说明：
-- 与根目录 `_conf_schema.json` 的 15 个配置项保持一一对应。
+- 与根目录 `_conf_schema.json` 的 17 个配置项保持一一对应。
 - 严格校验类型（拒绝将 `bool` 误作 `int`）、回环监听地址、端口范围、URL 合法性、
   分辨率上下限、4C4G FFmpeg 线程红线（`1..2`）与限流参数。
 - 提供脱敏 `__repr__` 与 `to_safe_dict()`，确保 `worker_token` 绝不出现在日志或状态回显中。
@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +23,8 @@ _MIN_IMAGE_SIDE = 64
 _MAX_IMAGE_SIDE = 2048
 _MIN_FFMPEG_THREADS = 1
 _MAX_FFMPEG_THREADS = 2
+_MIN_MOTION_STRENGTH = 0.4
+_MAX_MOTION_STRENGTH = 2.0
 _MASKED_SECRET = "***"
 
 
@@ -35,6 +38,15 @@ def _require_int(field_name: str, value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"Config '{field_name}' must be an integer, got {type(value).__name__}.")
     return value
+
+
+def _require_finite_float(field_name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"Config '{field_name}' must be a float, got {type(value).__name__}.")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"Config '{field_name}' must be a finite number, got {value!r}.")
+    return result
 
 
 def _require_str(field_name: str, value: Any) -> str:
@@ -81,7 +93,7 @@ def _validate_public_base_url(raw_url: str) -> str:
 
 @dataclass(slots=True, repr=False)
 class PluginConfig:
-    """`astrbot-live2d` 运行时配置模型（对应 `_conf_schema.json` 全部 15 项字段）。"""
+    """`astrbot-live2d` 运行时配置模型（对应 `_conf_schema.json` 全部 17 项字段）。"""
 
     worker_bind_host: str = "127.0.0.1"
     worker_bind_port: int = 6190
@@ -91,6 +103,8 @@ class PluginConfig:
     gpu_task_timeout_sec: int = 90
     enable_local_fallback: bool = True
     local_enable_matting: bool = False
+    local_motion_strength: float = 1.0
+    local_enable_atmosphere: bool = True
     default_output_format: str = "mp4"
     max_image_side: int = 720
     ffmpeg_threads: int = 2
@@ -131,6 +145,18 @@ class PluginConfig:
         )
         self.local_enable_matting = _require_bool(
             "local_enable_matting", self.local_enable_matting
+        )
+        motion_strength = _require_finite_float(
+            "local_motion_strength", self.local_motion_strength
+        )
+        if not (_MIN_MOTION_STRENGTH <= motion_strength <= _MAX_MOTION_STRENGTH):
+            raise ValueError(
+                f"Config 'local_motion_strength' must be in "
+                f"{_MIN_MOTION_STRENGTH}..{_MAX_MOTION_STRENGTH}, got {motion_strength}."
+            )
+        self.local_motion_strength = motion_strength
+        self.local_enable_atmosphere = _require_bool(
+            "local_enable_atmosphere", self.local_enable_atmosphere
         )
 
         fmt = _require_str("default_output_format", self.default_output_format).strip().lower()
@@ -193,6 +219,8 @@ class PluginConfig:
             "gpu_task_timeout_sec",
             "enable_local_fallback",
             "local_enable_matting",
+            "local_motion_strength",
+            "local_enable_atmosphere",
             "default_output_format",
             "max_image_side",
             "ffmpeg_threads",
@@ -215,6 +243,8 @@ class PluginConfig:
             "gpu_task_timeout_sec": self.gpu_task_timeout_sec,
             "enable_local_fallback": self.enable_local_fallback,
             "local_enable_matting": self.local_enable_matting,
+            "local_motion_strength": self.local_motion_strength,
+            "local_enable_atmosphere": self.local_enable_atmosphere,
             "default_output_format": self.default_output_format,
             "max_image_side": self.max_image_side,
             "ffmpeg_threads": self.ffmpeg_threads,

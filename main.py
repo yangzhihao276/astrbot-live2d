@@ -478,6 +478,8 @@ class Live2DPlugin(Star):
                 default_options=LocalRenderOptions(
                     max_image_side=self.plugin_config.max_image_side,
                     enable_matting=self.plugin_config.local_enable_matting,
+                    motion_strength=self.plugin_config.local_motion_strength,
+                    enable_atmosphere=self.plugin_config.local_enable_atmosphere,
                     ffmpeg_threads=self.plugin_config.ffmpeg_threads,
                 ),
             )

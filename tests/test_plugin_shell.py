@@ -197,6 +197,8 @@ def _base_config(**overrides: Any) -> dict[str, Any]:
         "gpu_task_timeout_sec": 90,
         "enable_local_fallback": True,
         "local_enable_matting": False,
+        "local_motion_strength": 1.0,
+        "local_enable_atmosphere": True,
         "default_output_format": "mp4",
         "max_image_side": 720,
         "ffmpeg_threads": 2,
@@ -1060,3 +1062,23 @@ def test_package_import_isolates_core_from_top_level_sentinel(tmp_path: Path) ->
         for key, mod in saved_modules.items():
             if mod is not None:
                 sys.modules[key] = mod
+
+
+async def test_local_tuning_options_forwarded_to_engine(tmp_path: Path) -> None:
+    png_bytes = _make_png_bytes()
+    img_path = tmp_path / "src.png"
+    img_path.write_bytes(png_bytes)
+    ev = FakeEvent(messages=[Image.fromFileSystem(img_path)], sender_id="u_tune")
+
+    plugin, engine = _build_plugin(
+        tmp_path / "tune",
+        local_motion_strength=1.4,
+        local_enable_atmosphere=False,
+    )
+    res = await plugin.process_l2d_command(ev, "local")
+    assert res[0].kind == "chain"
+    assert len(engine.calls) == 1
+    opts = engine.calls[0]["options"]
+    assert isinstance(opts, LocalRenderOptions)
+    assert opts.motion_strength == pytest.approx(1.4)
+    assert opts.enable_atmosphere is False

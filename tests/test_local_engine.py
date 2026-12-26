@@ -19,7 +19,11 @@ from core.config import PluginConfig
 from core.local_engine import (
     Local25DEngine,
     LocalRenderOptions,
+    _apply_smile_lift,
     _detect_frontal_face,
+    _FaceRegion,
+    _prepare_render_state,
+    _render_frame,
 )
 from core.media_utils import MediaProcessor, TempStorageCleaner
 from core.models import EngineKind, MotionPreset, OutputFormat
@@ -234,6 +238,8 @@ def test_local_render_options_validation() -> None:
     assert opts.duration_sec == 3.0
     assert opts.max_image_side == 720
     assert opts.enable_matting is False
+    assert opts.motion_strength == pytest.approx(1.0)
+    assert opts.enable_atmosphere is True
     assert opts.ffmpeg_threads == 2
     assert opts.total_frames == 72
 
@@ -243,6 +249,18 @@ def test_local_render_options_validation() -> None:
         LocalRenderOptions(duration_sec=0)
     with pytest.raises(ValueError):
         LocalRenderOptions(max_image_side=1)
+    with pytest.raises(ValueError):
+        LocalRenderOptions(motion_strength=0.39)
+    with pytest.raises(ValueError):
+        LocalRenderOptions(motion_strength=2.01)
+    with pytest.raises(ValueError):
+        LocalRenderOptions(motion_strength=float("nan"))
+    with pytest.raises(ValueError):
+        LocalRenderOptions(motion_strength=float("inf"))
+    with pytest.raises(ValueError):
+        LocalRenderOptions(motion_strength=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        LocalRenderOptions(enable_atmosphere="yes")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         LocalRenderOptions(ffmpeg_threads=3)
     with pytest.raises(ValueError):
@@ -394,6 +412,141 @@ async def test_720p_72frames_non_blocking_event_loop_and_peak_memory(tmp_path: P
     assert peak_mb < 350.0, f"Peak memory exceeded 350MB budget: {peak_mb:.2f}MB"
     assert ticks >= 2, f"Event loop heartbeat barely ran during render: ticks={ticks}"
     assert max_lag_ms < 250.0, f"Event loop blocked too long: max_lag_ms={max_lag_ms:.2f}ms"
+
+
+async def test_motion_strength_scales_visible_displacement(tmp_path: Path) -> None:
+    src = _save_synthetic_portrait(tmp_path / "portrait_strength.png", 256, 256)
+    rec_low = RecordingMediaProcessor(keep_boundary_frames=True)
+    rec_default = RecordingMediaProcessor(keep_boundary_frames=True)
+    rec_high = RecordingMediaProcessor(keep_boundary_frames=True)
+    eng_low = Local25DEngine(media_processor=rec_low)
+    eng_default = Local25DEngine(media_processor=rec_default)
+    eng_high = Local25DEngine(media_processor=rec_high)
+
+    await eng_low.render(
+        src,
+        tmp_path / "low.mp4",
+        motion=MotionPreset.IDLE,
+        options=LocalRenderOptions(motion_strength=0.5, enable_atmosphere=False),
+    )
+    await eng_default.render(
+        src,
+        tmp_path / "default.mp4",
+        motion=MotionPreset.IDLE,
+        options=LocalRenderOptions(motion_strength=1.0, enable_atmosphere=False),
+    )
+    await eng_high.render(
+        src,
+        tmp_path / "high.mp4",
+        motion=MotionPreset.IDLE,
+        options=LocalRenderOptions(motion_strength=1.5, enable_atmosphere=False),
+    )
+
+    diff_low = _mean_abs_diff(rec_low.calls[0]["first_frame"], rec_low.calls[0]["mid_frame"])
+    diff_default = _mean_abs_diff(
+        rec_default.calls[0]["first_frame"], rec_default.calls[0]["mid_frame"]
+    )
+    diff_high = _mean_abs_diff(rec_high.calls[0]["first_frame"], rec_high.calls[0]["mid_frame"])
+    assert diff_default > diff_low
+    assert diff_high > diff_default * 1.15
+
+
+async def test_atmosphere_toggle_and_loop_closure(tmp_path: Path) -> None:
+    src = _save_synthetic_portrait(tmp_path / "portrait_atmo.png", 256, 256)
+    rec_on = RecordingMediaProcessor(keep_boundary_frames=True)
+    rec_off = RecordingMediaProcessor(keep_boundary_frames=True)
+    eng_on = Local25DEngine(media_processor=rec_on)
+    eng_off = Local25DEngine(media_processor=rec_off)
+
+    await eng_on.render(
+        src,
+        tmp_path / "atmo_on.mp4",
+        motion=MotionPreset.IDLE,
+        options=LocalRenderOptions(enable_atmosphere=True),
+    )
+    await eng_off.render(
+        src,
+        tmp_path / "atmo_off.mp4",
+        motion=MotionPreset.IDLE,
+        options=LocalRenderOptions(enable_atmosphere=False),
+    )
+
+    mid_diff_on_off = _mean_abs_diff(rec_on.calls[0]["mid_frame"], rec_off.calls[0]["mid_frame"])
+    loop_diff_on = _mean_abs_diff(rec_on.calls[0]["first_frame"], rec_on.calls[0]["last_frame"])
+    mid_diff_on = _mean_abs_diff(rec_on.calls[0]["first_frame"], rec_on.calls[0]["mid_frame"])
+    assert mid_diff_on_off > 0.25
+    assert loop_diff_on < mid_diff_on
+
+
+def test_smile_lift_guards_no_face_and_fixes_attenuation(tmp_path: Path) -> None:
+    src = _save_non_frontal_background(tmp_path / "no_face.png", 256, 256)
+    state = _prepare_render_state(src, MotionPreset.SMILE, LocalRenderOptions())
+
+    # 1. face=None 时严禁误揉衣物或背景
+    state.face = None
+    np.copyto(state.map_x, state.base_x)
+    np.copyto(state.map_y, state.base_y)
+    _apply_smile_lift(state, 1.0)
+    assert np.array_equal(state.map_x, state.base_x)
+    assert np.array_equal(state.map_y, state.base_y)
+
+    # 2. 检出正脸时嘴角最大上扬显著 >= 2.0 px（验证 4/27 衰减 Bug 已修复）
+    state.face = _FaceRegion(x=68, y=44, w=120, h=140, eyes=())
+    np.copyto(state.map_x, state.base_x)
+    np.copyto(state.map_y, state.base_y)
+    _apply_smile_lift(state, 1.0)
+    max_corner_lift = float(np.max(state.map_y - state.base_y))
+    assert max_corner_lift >= 2.0, f"Expected smile corner lift >= 2.0px, got {max_corner_lift}"
+
+
+@pytest.mark.parametrize(
+    ("enable_matting", "motion_strength"),
+    [
+        (True, 1.0),
+        (True, 2.0),
+        (False, 2.0),
+    ],
+)
+def test_matting_and_max_strength_keep_positive_jacobian(
+    tmp_path: Path,
+    enable_matting: bool,
+    motion_strength: float,
+) -> None:
+    """回归保护：enable_matting=True 与满档 motion_strength=2.0 下映射场不得出现局部折叠。"""
+    src = _save_synthetic_portrait(tmp_path / "portrait_jac.png", 320, 240)
+    opts = LocalRenderOptions(
+        fps=12,
+        duration_sec=2.0,
+        enable_matting=enable_matting,
+        motion_strength=motion_strength,
+        enable_atmosphere=False,
+    )
+    state = _prepare_render_state(src, MotionPreset.WINK, opts)
+
+    # 排除刻意做眼睑闭合压缩变形的眼部 ROI（闭合时眼睑垂直采样梯度天然收敛至负值）
+    check_mask = np.ones((state.height, state.width), dtype=bool)
+    if state.face is not None:
+        for eye in state.face.eyes:
+            x0 = max(0, int(eye.cx - eye.rx * 1.8))
+            x1 = min(state.width, int(eye.cx + eye.rx * 1.8))
+            y0 = max(0, int(eye.cy - eye.ry * 2.2))
+            y1 = min(state.height, int(eye.cy + eye.ry * 2.2))
+            check_mask[y0:y1, x0:x1] = False
+
+    min_det = float("inf")
+    for frame_idx in range(state.total_frames):
+        _render_frame(state, frame_idx)
+        dmx_dy, dmx_dx = np.gradient(state.map_x)
+        dmy_dy, dmy_dx = np.gradient(state.map_y)
+        det = dmx_dx * dmy_dy - dmx_dy * dmy_dx
+        min_det = min(min_det, float(det[check_mask].min()))
+
+    assert min_det > 0.0, (
+        f"Detected local folding (det={min_det:.4f}) for "
+        f"enable_matting={enable_matting}, motion_strength={motion_strength}"
+    )
+    if enable_matting and motion_strength <= 1.0:
+        assert min_det > 0.35, f"Expected smooth matting Jacobian > 0.35, got {min_det:.4f}"
 
 
 async def test_queue_manager_fallback_integration_with_real_local_engine(tmp_path: Path) -> None:

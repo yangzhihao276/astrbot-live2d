@@ -47,6 +47,18 @@
     "default": false,
     "hint": "默认关闭以严格控制 4C4G CPU 耗时与内存峰值；开启后可在简单背景立绘上增强 2.5D 视差层次。"
   },
+  "local_motion_strength": {
+    "description": "本地 2.5D 引擎动效强度倍率",
+    "type": "float",
+    "default": 1.0,
+    "hint": "控制呼吸、头身微倾摆、2.5D 视差与发丝风动幅度，推荐范围 0.4 ~ 2.0；默认 1.0，数值越大动效越明显。"
+  },
+  "local_enable_atmosphere": {
+    "description": "本地 2.5D 引擎是否启用柔和氛围光效",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后叠加与吸气同步的微弱光影呼吸及自适应配色的闭合循环漂浮微光粒子；关闭可略微降低 CPU 消耗。"
+  },
   "default_output_format": {
     "description": "默认输出动图格式",
     "type": "string",

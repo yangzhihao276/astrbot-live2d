@@ -77,7 +77,7 @@ def test_config_defaults_match_conf_schema() -> None:
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     cfg = PluginConfig()
 
-    assert len(schema) == 15
+    assert len(schema) == 17
     for field_name, meta in schema.items():
         assert hasattr(cfg, field_name), f"Missing field in PluginConfig: {field_name}"
         assert getattr(cfg, field_name) == meta["default"]
@@ -94,6 +94,8 @@ def test_config_from_dict_normalization_and_unknown_fields() -> None:
             "public_base_url": "  https://example.com/_l2d_api///  ",
             "worker_token": TEST_TOKEN,
             "default_output_format": "GIF",
+            "local_motion_strength": 1.45,
+            "local_enable_atmosphere": False,
             "max_image_side": 512,
             "ffmpeg_threads": 1,
             "user_cooldown_sec": 0,
@@ -107,6 +109,8 @@ def test_config_from_dict_normalization_and_unknown_fields() -> None:
     assert cfg.worker_bind_port == 6191
     assert cfg.public_base_url == "https://example.com/_l2d_api"
     assert cfg.default_output_format == "gif"
+    assert cfg.local_motion_strength == pytest.approx(1.45)
+    assert cfg.local_enable_atmosphere is False
     assert cfg.max_image_side == 512
     assert cfg.ffmpeg_threads == 1
     assert cfg.user_cooldown_sec == 0
@@ -174,6 +178,15 @@ def test_config_accepts_loopback_hosts(host: str) -> None:
         {"daily_limit_per_user": False},
         {"enable_local_fallback": "true"},
         {"local_enable_matting": 0},
+        {"local_motion_strength": 0.39},
+        {"local_motion_strength": 2.01},
+        {"local_motion_strength": float("nan")},
+        {"local_motion_strength": float("inf")},
+        {"local_motion_strength": float("-inf")},
+        {"local_motion_strength": True},
+        {"local_motion_strength": "1.0"},
+        {"local_enable_atmosphere": 1},
+        {"local_enable_atmosphere": "false"},
         {"enable_llm_tool": 1},
     ],
 )

@@ -514,6 +514,8 @@ class QueueManager:
         options = LocalRenderOptions(
             max_image_side=self.config.max_image_side,
             enable_matting=self.config.local_enable_matting,
+            motion_strength=self.config.local_motion_strength,
+            enable_atmosphere=self.config.local_enable_atmosphere,
             ffmpeg_threads=self.config.ffmpeg_threads,
         )
 
