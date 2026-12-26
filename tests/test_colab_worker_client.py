@@ -7,25 +7,30 @@ import asyncio
 import io
 import json
 import logging
+import pickle
 import re
 from pathlib import Path
 from typing import Any
 
 import aiohttp
+import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from PIL import Image
 
 from colab.liveportrait_worker import (
+    ANIME_LIP_KP_INDICES,
     ERR_GPU_OOM,
     ERR_NO_FACE_DETECTED,
     GpuOomError,
     InferenceFailedError,
+    LivePortraitCliEngine,
     LivePortraitWorker,
     NoFaceDetectedError,
     WorkerConfig,
     classify_inference_error,
+    generate_anime_motion_templates,
     resolve_driving_template,
 )
 from core.config import PluginConfig
@@ -696,3 +701,147 @@ def test_colab_notebook_nbformat4_and_compliance() -> None:
         assert match in {"127.0.0.1", "0.0.0.0"}, f"Unexpected IPv4 in notebook: {match}"
     assert "sk-" not in raw
     assert "BEGIN PRIVATE KEY" not in raw
+
+
+# ---------------------------------------------------------------------------
+# 8. 二次元 Live2D .pkl 运动模板、优先解析与专项 CLI 参数回归测试
+# ---------------------------------------------------------------------------
+def test_generate_anime_motion_templates_schema_and_zero_lips(tmp_path: Path) -> None:
+    templates_dir = tmp_path / "driving_templates"
+    generated = generate_anime_motion_templates(templates_dir)
+    assert set(generated.keys()) == {"idle", "blink", "smile", "nod", "wink"}
+
+    loaded: dict[str, dict[str, Any]] = {}
+    for motion, pkl_path in generated.items():
+        assert pkl_path.name == f"{motion}.pkl"
+        assert pkl_path.is_file()
+        with pkl_path.open("rb") as fp:
+            data = pickle.load(fp)
+        loaded[motion] = data
+
+        assert data["n_frames"] == 75
+        assert data["output_fps"] == 25
+        assert len(data["motion"]) == 75
+        assert len(data["c_eyes_lst"]) == 75
+        assert len(data["c_lip_lst"]) == 75
+
+        # 第 0 帧严格中性态
+        frame0 = data["motion"][0]
+        assert np.allclose(frame0["R"], np.eye(3, dtype=np.float32).reshape(1, 3, 3))
+        assert np.allclose(frame0["exp"], 0.0)
+        assert np.allclose(frame0["t"], 0.0)
+        assert np.allclose(frame0["scale"], np.array([[1.0]], dtype=np.float32))
+
+        # 第 74 帧平滑回到中性态（嘴唇/表情均归零）
+        frame_last = data["motion"][-1]
+        assert np.allclose(frame_last["exp"], 0.0)
+        assert float(np.max(np.abs(frame_last["R"] - np.eye(3, dtype=np.float32)))) < 0.02
+
+        # 必须包含 c_eyes_lst 与 c_lip_lst 避免 LivePortrait KeyError
+        assert np.allclose(data["c_eyes_lst"][0], np.array([[0.35, 0.35]], dtype=np.float32))
+        assert np.allclose(data["c_lip_lst"][0], np.array([[0.0]], dtype=np.float32))
+
+        # 非 smile 动作的嘴唇 6 个关键点在全部 75 帧中严格全 0
+        if motion != "smile":
+            for frame in data["motion"]:
+                lip_slice = frame["exp"][0, list(ANIME_LIP_KP_INDICES), :]
+                assert float(np.max(np.abs(lip_slice))) == 0.0
+
+    # wink.pkl 仅左眼（kp11/kp13）非零，右眼（kp15/kp16）严格全 0
+    wink_exps = np.stack([f["exp"][0] for f in loaded["wink"]["motion"]], axis=0)
+    assert float(np.max(np.abs(wink_exps[:, [11, 13], 1]))) > 0.0
+    assert float(np.max(np.abs(wink_exps[:, [15, 16], :]))) == 0.0
+
+    # blink.pkl 双眼对称非零
+    blink_exps = np.stack([f["exp"][0] for f in loaded["blink"]["motion"]], axis=0)
+    assert float(np.max(np.abs(blink_exps[:, 11, 1]))) > 0.0
+    assert np.allclose(blink_exps[:, 11, 1], blink_exps[:, 15, 1])
+    assert np.allclose(blink_exps[:, 13, 1], blink_exps[:, 16, 1])
+
+    # nod.pkl 存在明显俯仰旋转变化
+    nod_rot = np.stack([f["R"][0] for f in loaded["nod"]["motion"]], axis=0)
+    assert float(np.max(np.abs(nod_rot - np.eye(3, dtype=np.float32)))) > 0.05
+
+    # smile.pkl 存在温和微笑增量（kp17/kp14/kp20 非零）
+    smile_exps = np.stack([f["exp"][0] for f in loaded["smile"]["motion"]], axis=0)
+    assert float(np.max(np.abs(smile_exps[:, [14, 17, 20], :]))) > 0.0
+
+    # overwrite=False 不覆盖已有自定义文件
+    sentinel = b"CUSTOM_SENTINEL"
+    (templates_dir / "wink.pkl").write_bytes(sentinel)
+    generate_anime_motion_templates(templates_dir, overwrite=False)
+    assert (templates_dir / "wink.pkl").read_bytes() == sentinel
+
+
+def test_resolve_driving_template_supports_pkl_and_mp4_priority(tmp_path: Path) -> None:
+    templates_dir = tmp_path / "driving_templates"
+    templates_dir.mkdir(parents=True)
+
+    idle_mp4 = templates_dir / "idle.mp4"
+    idle_mp4.write_bytes(b"mp4")
+    assert resolve_driving_template(tmp_path, "wink") == idle_mp4
+
+    idle_pkl = templates_dir / "idle.pkl"
+    idle_pkl.write_bytes(b"pkl")
+    assert resolve_driving_template(tmp_path, "wink") == idle_pkl
+
+    wink_mp4 = templates_dir / "wink.mp4"
+    wink_mp4.write_bytes(b"mp4")
+    assert resolve_driving_template(tmp_path, "wink") == wink_mp4
+
+    wink_pkl = templates_dir / "wink.pkl"
+    wink_pkl.write_bytes(b"pkl")
+    assert resolve_driving_template(tmp_path, "wink") == wink_pkl
+
+    with pytest.raises(InferenceFailedError):
+        resolve_driving_template(tmp_path, "../evil")
+
+
+def test_liveportrait_cli_engine_builds_anime_motion_args(tmp_path: Path) -> None:
+    engine = LivePortraitCliEngine(drive_root=tmp_path)
+    script_path = tmp_path / "inference.py"
+    input_path = tmp_path / "in.png"
+    work_dir = tmp_path / "out"
+
+    # wink + .mp4 -> animation_region eyes, multiplier 0.9
+    cmd_wink_mp4, region_w_mp4, mult_w_mp4 = engine._build_inference_cmd(
+        script_path=script_path,
+        input_path=input_path,
+        driving_template=tmp_path / "wink.mp4",
+        work_dir=work_dir,
+        motion="wink",
+    )
+    assert region_w_mp4 == "eyes"
+    assert mult_w_mp4 == pytest.approx(0.9)
+    assert "--det_thresh" in cmd_wink_mp4 and "0.1" in cmd_wink_mp4
+    assert "--driving_option" in cmd_wink_mp4 and "expression-friendly" in cmd_wink_mp4
+    assert "--flag_do_crop" in cmd_wink_mp4
+    assert "--flag_stitching" in cmd_wink_mp4
+    assert "--flag_pasteback" in cmd_wink_mp4
+    assert "--flag_relative_motion" in cmd_wink_mp4
+    assert cmd_wink_mp4[cmd_wink_mp4.index("--animation_region") + 1] == "eyes"
+    assert cmd_wink_mp4[cmd_wink_mp4.index("--driving_multiplier") + 1] == "0.9"
+
+    # wink + .pkl -> animation_region all
+    cmd_wink_pkl, region_w_pkl, mult_w_pkl = engine._build_inference_cmd(
+        script_path=script_path,
+        input_path=input_path,
+        driving_template=tmp_path / "wink.pkl",
+        work_dir=work_dir,
+        motion="wink",
+    )
+    assert region_w_pkl == "all"
+    assert mult_w_pkl == pytest.approx(0.9)
+    assert cmd_wink_pkl[cmd_wink_pkl.index("--animation_region") + 1] == "all"
+
+    # nod + .mp4 -> animation_region pose, multiplier 0.85
+    cmd_nod_mp4, region_n_mp4, mult_n_mp4 = engine._build_inference_cmd(
+        script_path=script_path,
+        input_path=input_path,
+        driving_template=tmp_path / "nod.mp4",
+        work_dir=work_dir,
+        motion="nod",
+    )
+    assert region_n_mp4 == "pose"
+    assert mult_n_mp4 == pytest.approx(0.85)
+    assert cmd_nod_mp4[cmd_nod_mp4.index("--animation_region") + 1] == "pose"

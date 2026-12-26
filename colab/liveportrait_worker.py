@@ -18,7 +18,9 @@ import argparse
 import asyncio
 import inspect
 import logging
+import math
 import os
+import pickle
 import re
 import shutil
 import sys
@@ -33,6 +35,8 @@ from urllib.parse import urlsplit
 import aiohttp
 
 __all__ = [
+    "ANIME_LIP_KP_INDICES",
+    "ANIME_MOTION_CLI_PROFILES",
     "DEFAULT_DRIVE_ROOT",
     "DEFAULT_SUPPORTED_MOTIONS",
     "DEFAULT_WORKER_ID",
@@ -53,6 +57,7 @@ __all__ = [
     "default_cuda_cleanup",
     "default_gpu_probe",
     "default_unassign",
+    "generate_anime_motion_templates",
     "main",
     "resolve_driving_template",
 ]
@@ -65,6 +70,20 @@ DEFAULT_HEARTBEAT_INTERVAL_SEC = 10.0
 DEFAULT_POLL_TIMEOUT_SEC = 20.0
 DEFAULT_IDLE_UNASSIGN_MINUTES = 20.0
 DEFAULT_SUPPORTED_MOTIONS: tuple[str, ...] = ("idle", "blink", "smile", "nod", "wink")
+
+# LivePortrait 官方关键点定义中嘴唇 6 个索引（非 smile 动作严格锁定为 0.0，杜绝乱动嘴）
+ANIME_LIP_KP_INDICES: tuple[int, ...] = (6, 12, 14, 17, 19, 20)
+
+# 二次元专项动作 CLI 配置：
+# - `.pkl` 干净运动模板嘴唇严格归零（smile 除外），可安全使用 `animation_region=all`；
+# - 外源 `.mp4` 驱动视频按动作限制 `video_animation_region`，防止非微笑动作被带歪动嘴。
+ANIME_MOTION_CLI_PROFILES: dict[str, dict[str, Any]] = {
+    "wink": {"driving_multiplier": 0.90, "video_animation_region": "eyes"},
+    "blink": {"driving_multiplier": 0.85, "video_animation_region": "eyes"},
+    "nod": {"driving_multiplier": 0.85, "video_animation_region": "pose"},
+    "idle": {"driving_multiplier": 0.80, "video_animation_region": "all"},
+    "smile": {"driving_multiplier": 0.80, "video_animation_region": "exp"},
+}
 
 MAX_POLL_TIMEOUT_SEC = 25.0
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024
@@ -347,32 +366,232 @@ class WorkerConfig:
 
 
 # ---------------------------------------------------------------------------
-# 驱动模板匹配与环境钩子（懒加载 torch / google.colab）
 # ---------------------------------------------------------------------------
+# 二次元 Live2D 运动模板生成器（.pkl）与驱动模板匹配
+# ---------------------------------------------------------------------------
+def _smooth_bump(u: float, center: float, half_width: float) -> float:
+    """C¹ 平滑局部凸起，区间外严格为 0，峰值处为 1.0。"""
+    d = abs(u - center) / half_width
+    if d >= 1.0:
+        return 0.0
+    return 0.5 * (1.0 + math.cos(math.pi * d))
+
+
+def _euler_deg_to_rot(np_mod: Any, pitch_deg: float, yaw_deg: float, roll_deg: float) -> Any:
+    """将欧拉角（度）转换为 LivePortrait 使用的 `(1, 3, 3)` float32 旋转矩阵。"""
+    rx = math.radians(pitch_deg)
+    ry = math.radians(yaw_deg)
+    rz = math.radians(roll_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    rot_x = np_mod.array(
+        [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]],
+        dtype=np_mod.float32,
+    )
+    rot_y = np_mod.array(
+        [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]],
+        dtype=np_mod.float32,
+    )
+    rot_z = np_mod.array(
+        [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]],
+        dtype=np_mod.float32,
+    )
+    return (rot_x @ rot_y @ rot_z).reshape(1, 3, 3).astype(np_mod.float32)
+
+
+def _motion_region_for_template(motion: str, template_path: Path | None) -> tuple[str, float]:
+    clean_motion = str(motion).strip().lower()
+    profile = ANIME_MOTION_CLI_PROFILES.get(
+        clean_motion,
+        {"driving_multiplier": 0.80, "video_animation_region": "all"},
+    )
+    multiplier = float(profile["driving_multiplier"])
+    if template_path is not None and template_path.suffix.lower() == ".pkl":
+        return "all", multiplier
+    return str(profile["video_animation_region"]), multiplier
+
+
+def _build_single_anime_template(np_mod: Any, motion: str) -> dict[str, Any]:
+    """构建单个兼容人类版 LivePortrait 管线的 75 帧 25 FPS `.pkl` 运动模板。"""
+    n_frames = 75
+    output_fps = 25
+
+    def _raw_pose_and_exp(u: float) -> tuple[float, float, float, float, Any]:
+        exp = np_mod.zeros((1, 21, 3), dtype=np_mod.float32)
+        pitch = 0.0
+        yaw = 0.0
+        roll = 0.0
+        t_y = 0.0
+
+        if motion == "wink":
+            w_left = 24.0 * _smooth_bump(u, 0.45, 0.24)
+            exp[0, 11, 1] += w_left * 0.001
+            exp[0, 13, 1] += w_left * -0.0003
+            exp[0, 3, 1] += w_left * -0.00025
+            tilt = _smooth_bump(u, 0.45, 0.30)
+            roll = 2.2 * tilt
+            yaw = -1.8 * tilt
+            pitch = 0.8 * math.sin(2.0 * math.pi * u)
+            t_y = 0.003 * math.sin(2.0 * math.pi * u)
+        elif motion == "blink":
+            w = 22.0 * _smooth_bump(u, 0.35, 0.11) + 18.0 * _smooth_bump(u, 0.72, 0.10)
+            exp[0, 11, 1] += w * 0.001
+            exp[0, 13, 1] += w * -0.0003
+            exp[0, 15, 1] += w * 0.001
+            exp[0, 16, 1] += w * -0.0003
+            pitch = 1.0 * math.sin(2.0 * math.pi * u)
+            roll = 0.8 * math.sin(2.0 * math.pi * u)
+            t_y = 0.004 * math.sin(2.0 * math.pi * u)
+        elif motion == "idle":
+            w = 20.0 * _smooth_bump(u, 0.55, 0.10)
+            exp[0, 11, 1] += w * 0.001
+            exp[0, 13, 1] += w * -0.0003
+            exp[0, 15, 1] += w * 0.001
+            exp[0, 16, 1] += w * -0.0003
+            pitch = 1.4 * math.sin(2.0 * math.pi * u)
+            yaw = 2.4 * math.sin(2.0 * math.pi * u)
+            roll = 1.4 * math.sin(4.0 * math.pi * u)
+            t_y = 0.005 * math.sin(2.0 * math.pi * u)
+        elif motion == "nod":
+            nod_w = _smooth_bump(u, 0.30, 0.16) + 0.85 * _smooth_bump(u, 0.68, 0.16)
+            pitch = 5.5 * nod_w
+            roll = 0.6 * math.sin(2.0 * math.pi * u)
+            t_y = -0.005 * nod_w
+            w = 18.0 * _smooth_bump(u, 0.50, 0.10)
+            exp[0, 11, 1] += w * 0.001
+            exp[0, 13, 1] += w * -0.0003
+            exp[0, 15, 1] += w * 0.001
+            exp[0, 16, 1] += w * -0.0003
+        elif motion == "smile":
+            # 严格遵循 LivePortrait 官方 gradio_pipeline.py update_delta_new_smile 系数
+            s = 0.50 * _smooth_bump(u, 0.50, 0.38)
+            exp[0, 20, 1] += s * -0.001
+            exp[0, 14, 1] += s * -0.002
+            exp[0, 17, 1] += s * 0.0065
+            exp[0, 17, 2] += s * 0.003
+            exp[0, 13, 1] += s * -0.00275
+            exp[0, 16, 1] += s * -0.00275
+            exp[0, 3, 1] += s * -0.0035
+            exp[0, 7, 1] += s * -0.0035
+            w = 12.0 * _smooth_bump(u, 0.48, 0.09)
+            exp[0, 11, 1] += w * 0.001
+            exp[0, 13, 1] += w * -0.0003
+            exp[0, 15, 1] += w * 0.001
+            exp[0, 16, 1] += w * -0.0003
+            roll = 1.8 * _smooth_bump(u, 0.50, 0.35)
+            pitch = 0.8 * math.sin(2.0 * math.pi * u)
+            t_y = 0.003 * math.sin(2.0 * math.pi * u)
+        else:
+            raise InferenceFailedError(f"Unsupported anime motion template: {motion!r}.")
+
+        if motion != "smile":
+            for lip_idx in ANIME_LIP_KP_INDICES:
+                exp[0, lip_idx, :] = 0.0
+
+        return pitch, yaw, roll, t_y, exp
+
+    pitch0, yaw0, roll0, ty0, exp0 = _raw_pose_and_exp(0.0)
+    motion_list: list[dict[str, Any]] = []
+    c_eyes_lst: list[Any] = []
+    c_lip_lst: list[Any] = []
+
+    for frame_idx in range(n_frames):
+        u = frame_idx / n_frames
+        pitch, yaw, roll, t_y, exp = _raw_pose_and_exp(u)
+        rel_exp = (exp - exp0).astype(np_mod.float32)
+        if motion != "smile":
+            for lip_idx in ANIME_LIP_KP_INDICES:
+                rel_exp[0, lip_idx, :] = 0.0
+
+        rot = _euler_deg_to_rot(np_mod, pitch - pitch0, yaw - yaw0, roll - roll0)
+        trans = np_mod.array([[0.0, t_y - ty0, 0.0]], dtype=np_mod.float32)
+        scale = np_mod.array([[1.0]], dtype=np_mod.float32)
+        motion_list.append(
+            {
+                "scale": scale,
+                "R": rot,
+                "exp": rel_exp,
+                "t": trans,
+            }
+        )
+        c_eyes_lst.append(np_mod.array([[0.35, 0.35]], dtype=np_mod.float32))
+        c_lip_lst.append(np_mod.array([[0.0]], dtype=np_mod.float32))
+
+    return {
+        "n_frames": n_frames,
+        "output_fps": output_fps,
+        "motion": motion_list,
+        "c_eyes_lst": c_eyes_lst,
+        "c_lip_lst": c_lip_lst,
+    }
+
+
+def generate_anime_motion_templates(
+    templates_dir: Path,
+    *,
+    overwrite: bool = False,
+) -> dict[str, Path]:
+    """懒加载 NumPy 生成 5 个二次元 Live2D 运动模板（`.pkl`）至指定目录。"""
+    import numpy as np  # type: ignore[import-not-found]
+
+    target_dir = Path(templates_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    generated: dict[str, Path] = {}
+
+    for motion in DEFAULT_SUPPORTED_MOTIONS:
+        out_path = target_dir / f"{motion}.pkl"
+        if out_path.is_file() and not overwrite:
+            generated[motion] = out_path
+            continue
+
+        template = _build_single_anime_template(np, motion)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target_dir),
+            prefix=f".{motion}_",
+            suffix=".pkl.tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fp:
+                pickle.dump(template, fp, protocol=4)
+            os.replace(tmp_path, out_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        generated[motion] = out_path
+
+    return generated
+
+
 def resolve_driving_template(drive_root: Path, motion: str) -> Path:
-    """解析动作驱动视频模板路径，缺失时自动回退至 `idle.mp4`。
+    """解析动作驱动模板路径，兼容 `.pkl` 运动模板与 `.mp4` 驱动视频。
 
     查找顺序：
-    1. `<drive_root>/driving_templates/<motion>.mp4`
-    2. `<drive_root>/driving_templates/idle.mp4`
-    两者皆缺失时抛出 `InferenceFailedError`。
+    1. `<drive_root>/driving_templates/<motion>.pkl`
+    2. `<drive_root>/driving_templates/<motion>.mp4`
+    3. `<drive_root>/driving_templates/idle.pkl`
+    4. `<drive_root>/driving_templates/idle.mp4`
+    全部缺失时抛出 `InferenceFailedError`。
     """
     clean_motion = str(motion).strip().lower()
     if not _MOTION_NAME_RE.fullmatch(clean_motion):
         raise InferenceFailedError(f"Invalid motion preset name: {motion!r}.")
 
     templates_dir = Path(drive_root) / "driving_templates"
-    target = templates_dir / f"{clean_motion}.mp4"
-    if target.is_file():
-        return target
-
-    fallback = templates_dir / "idle.mp4"
-    if fallback.is_file():
-        return fallback
+    candidates = (
+        templates_dir / f"{clean_motion}.pkl",
+        templates_dir / f"{clean_motion}.mp4",
+        templates_dir / "idle.pkl",
+        templates_dir / "idle.mp4",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
 
     raise InferenceFailedError(
         f"Driving template not found for motion '{clean_motion}' "
-        f"and fallback 'idle.mp4' is missing in {templates_dir}."
+        f"and fallback 'idle.pkl'/'idle.mp4' are missing in {templates_dir}."
     )
 
 
@@ -480,6 +699,45 @@ class LivePortraitCliEngine:
         except Exception:
             return False
 
+    def _build_inference_cmd(
+        self,
+        *,
+        script_path: Path,
+        input_path: Path,
+        driving_template: Path,
+        work_dir: Path,
+        motion: str,
+    ) -> tuple[list[str], str, float]:
+        """构建二次元友好且按动作定制的 LivePortrait CLI 命令。"""
+        animation_region, driving_multiplier = _motion_region_for_template(
+            motion, driving_template
+        )
+        cmd = [
+            sys.executable,
+            str(script_path),
+            "-s",
+            str(input_path),
+            "-d",
+            str(driving_template),
+            "-o",
+            str(work_dir),
+            "--flag_do_crop",
+            "--flag_stitching",
+            "--flag_pasteback",
+            "--flag_relative_motion",
+            "--driving_option",
+            "expression-friendly",
+            "--det_thresh",
+            "0.1",
+            "--animation_region",
+            animation_region,
+            "--driving_multiplier",
+            str(driving_multiplier),
+        ]
+        if not self._is_cuda_available():
+            cmd.append("--flag_force_cpu")
+        return cmd, animation_region, driving_multiplier
+
     async def render(
         self,
         *,
@@ -490,28 +748,38 @@ class LivePortraitCliEngine:
         max_image_side: int,
         driving_template: Path | None,
     ) -> Path:
-        resolved_template = (
-            driving_template
-            if driving_template is not None and driving_template.is_file()
-            else resolve_driving_template(self.drive_root, motion)
-        )
+        if driving_template is not None and driving_template.is_file():
+            resolved_template = driving_template
+        else:
+            try:
+                resolved_template = resolve_driving_template(self.drive_root, motion)
+            except InferenceFailedError:
+                templates_dir = self.drive_root / "driving_templates"
+                logger.info(
+                    "Driving templates missing in %s; auto-generating anime .pkl templates.",
+                    templates_dir,
+                )
+                await asyncio.to_thread(generate_anime_motion_templates, templates_dir)
+                resolved_template = resolve_driving_template(self.drive_root, motion)
+
         script_path = self._find_inference_script()
         work_dir = output_path.parent / "lp_out"
         await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
 
-        cmd = [
-            sys.executable,
-            str(script_path),
-            "-s",
-            str(input_path),
-            "-d",
-            str(resolved_template),
-            "-o",
-            str(work_dir),
-            "--flag_do_crop",
-        ]
-        if not self._is_cuda_available():
-            cmd.append("--flag_force_cpu")
+        cmd, animation_region, driving_multiplier = self._build_inference_cmd(
+            script_path=script_path,
+            input_path=input_path,
+            driving_template=resolved_template,
+            work_dir=work_dir,
+            motion=motion,
+        )
+        logger.info(
+            "Running LivePortrait: motion=%s template=%s animation_region=%s multiplier=%.2f",
+            motion,
+            resolved_template.name,
+            animation_region,
+            driving_multiplier,
+        )
 
         stdout_text, stderr_text, returncode = await self._run_subprocess(
             cmd, cwd=script_path.parent
@@ -1082,6 +1350,17 @@ class LivePortraitWorker:
             except InferenceFailedError:
                 driving_template = None
 
+            animation_region, _mult = _motion_region_for_template(motion, driving_template)
+            template_label = driving_template.name if driving_template is not None else "auto"
+            logger.info(
+                "Processing task_id=%s motion=%s template=%s animation_region=%s format=%s",
+                task_id,
+                motion,
+                template_label,
+                animation_region,
+                output_format,
+            )
+
             output_path = task_dir / f"output.{output_format}"
             start_mono = time.monotonic()
             rendered = await self._engine.render(
@@ -1110,6 +1389,14 @@ class LivePortraitWorker:
                 resolved_output,
                 output_format=output_format,
                 render_ms=render_ms,
+            )
+            logger.info(
+                "Uploaded task_id=%s motion=%s template=%s animation_region=%s render_ms=%d",
+                task_id,
+                motion,
+                template_label,
+                animation_region,
+                render_ms,
             )
         except _UnauthorizedError:
             return
