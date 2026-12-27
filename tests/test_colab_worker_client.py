@@ -21,14 +21,18 @@ from PIL import Image
 
 from colab.liveportrait_worker import (
     ANIME_LIP_KP_INDICES,
+    ANIME_TEMPLATE_VERSION,
     ERR_GPU_OOM,
     ERR_NO_FACE_DETECTED,
     GpuOomError,
     InferenceFailedError,
     LivePortraitCliEngine,
+    LivePortraitResidentEngine,
     LivePortraitWorker,
     NoFaceDetectedError,
     WorkerConfig,
+    _compute_hybrid_masks,
+    _HybridPostProcessor,
     classify_inference_error,
     generate_anime_motion_templates,
     resolve_driving_template,
@@ -693,6 +697,9 @@ def test_colab_notebook_nbformat4_and_compliance() -> None:
     all_code = "\n".join("".join(cell["source"]) for cell in code_cells)
     assert "/content/drive/MyDrive/astrbot_live2d" in all_code
     assert "/content/liveportrait_local" in all_code
+    assert "--exclude=pretrained_weights/liveportrait_animals" in all_code
+    assert "ENABLE_RESIDENT_ENGINE" in all_code
+    assert "ENABLE_HYBRID_POSTPROCESS" in all_code
     assert "google.colab" in all_code and "userdata" in all_code
     assert "L2D_API_BASE" in all_code
     assert "WORKER_TOKEN" in all_code
@@ -720,6 +727,7 @@ def test_generate_anime_motion_templates_schema_and_zero_lips(tmp_path: Path) ->
             data = pickle.load(fp)
         loaded[motion] = data
 
+        assert data["template_version"] == ANIME_TEMPLATE_VERSION == 2
         assert data["n_frames"] == 75
         assert data["output_fps"] == 25
         assert len(data["motion"]) == 75
@@ -735,7 +743,7 @@ def test_generate_anime_motion_templates_schema_and_zero_lips(tmp_path: Path) ->
 
         # 第 74 帧平滑回到中性态（嘴唇/表情均归零）
         frame_last = data["motion"][-1]
-        assert np.allclose(frame_last["exp"], 0.0)
+        assert np.allclose(frame_last["exp"], 0.0, atol=2e-4)
         assert float(np.max(np.abs(frame_last["R"] - np.eye(3, dtype=np.float32)))) < 0.02
 
         # 必须包含 c_eyes_lst 与 c_lip_lst 避免 LivePortrait KeyError
@@ -748,24 +756,36 @@ def test_generate_anime_motion_templates_schema_and_zero_lips(tmp_path: Path) ->
                 lip_slice = frame["exp"][0, list(ANIME_LIP_KP_INDICES), :]
                 assert float(np.max(np.abs(lip_slice))) == 0.0
 
-    # wink.pkl 仅左眼（kp11/kp13）非零，右眼（kp15/kp16）严格全 0
+    # wink.pkl 仅左眼眨眼（kp11/kp13 非零），右眼垂直眨眼轴严格全 0，但带右眼眼神微移与挑眉
     wink_exps = np.stack([f["exp"][0] for f in loaded["wink"]["motion"]], axis=0)
     assert float(np.max(np.abs(wink_exps[:, [11, 13], 1]))) > 0.0
-    assert float(np.max(np.abs(wink_exps[:, [15, 16], :]))) == 0.0
+    assert float(np.max(np.abs(wink_exps[:, [15, 16], 1]))) == 0.0
+    assert float(np.max(np.abs(wink_exps[:, 15, 0]))) > 0.0
+    assert float(np.max(np.abs(wink_exps[:, [1, 2], 1]))) > 0.0
 
-    # blink.pkl 双眼对称非零
+    # idle.pkl 带柔和眼神微动与呼吸眉动
+    idle_exps = np.stack([f["exp"][0] for f in loaded["idle"]["motion"]], axis=0)
+    assert float(np.max(np.abs(idle_exps[:, [11, 15], 0]))) > 0.0
+    assert float(np.max(np.abs(idle_exps[:, [1, 2], 1]))) > 0.0
+
+    # blink.pkl 双眼对称非零且带眼神流转
     blink_exps = np.stack([f["exp"][0] for f in loaded["blink"]["motion"]], axis=0)
     assert float(np.max(np.abs(blink_exps[:, 11, 1]))) > 0.0
     assert np.allclose(blink_exps[:, 11, 1], blink_exps[:, 15, 1])
     assert np.allclose(blink_exps[:, 13, 1], blink_exps[:, 16, 1])
+    assert float(np.max(np.abs(blink_exps[:, [11, 15], 0]))) > 0.0
 
-    # nod.pkl 存在明显俯仰旋转变化
+    # nod.pkl 存在明显俯仰旋转变化与轻挑眉
     nod_rot = np.stack([f["R"][0] for f in loaded["nod"]["motion"]], axis=0)
-    assert float(np.max(np.abs(nod_rot - np.eye(3, dtype=np.float32)))) > 0.05
+    nod_exps = np.stack([f["exp"][0] for f in loaded["nod"]["motion"]], axis=0)
+    assert float(np.max(np.abs(nod_rot - np.eye(3, dtype=np.float32)))) > 0.1
+    assert float(np.max(np.abs(nod_exps[:, [1, 2], 1]))) > 0.0
 
-    # smile.pkl 存在温和微笑增量（kp17/kp14/kp20 非零）
+    # smile.pkl 存在温和微笑增量（kp17/kp14/kp20 非零）、挑眉非零，且 kp[19] 全 3 轴严格为 0
     smile_exps = np.stack([f["exp"][0] for f in loaded["smile"]["motion"]], axis=0)
     assert float(np.max(np.abs(smile_exps[:, [14, 17, 20], :]))) > 0.0
+    assert float(np.max(np.abs(smile_exps[:, [1, 2], 1]))) > 0.0
+    assert float(np.max(np.abs(smile_exps[:, 19, :]))) == 0.0
 
     # overwrite=False 不覆盖已有自定义文件
     sentinel = b"CUSTOM_SENTINEL"
@@ -804,7 +824,7 @@ def test_liveportrait_cli_engine_builds_anime_motion_args(tmp_path: Path) -> Non
     input_path = tmp_path / "in.png"
     work_dir = tmp_path / "out"
 
-    # wink + .mp4 -> animation_region eyes, multiplier 0.9
+    # wink + .mp4 -> animation_region eyes, multiplier 1.0, scale 2.45
     cmd_wink_mp4, region_w_mp4, mult_w_mp4 = engine._build_inference_cmd(
         script_path=script_path,
         input_path=input_path,
@@ -813,15 +833,16 @@ def test_liveportrait_cli_engine_builds_anime_motion_args(tmp_path: Path) -> Non
         motion="wink",
     )
     assert region_w_mp4 == "eyes"
-    assert mult_w_mp4 == pytest.approx(0.9)
+    assert mult_w_mp4 == pytest.approx(1.0)
     assert "--det_thresh" in cmd_wink_mp4 and "0.1" in cmd_wink_mp4
+    assert "--scale" in cmd_wink_mp4 and cmd_wink_mp4[cmd_wink_mp4.index("--scale") + 1] == "2.45"
     assert "--driving_option" in cmd_wink_mp4 and "expression-friendly" in cmd_wink_mp4
     assert "--flag_do_crop" in cmd_wink_mp4
     assert "--flag_stitching" in cmd_wink_mp4
     assert "--flag_pasteback" in cmd_wink_mp4
     assert "--flag_relative_motion" in cmd_wink_mp4
     assert cmd_wink_mp4[cmd_wink_mp4.index("--animation_region") + 1] == "eyes"
-    assert cmd_wink_mp4[cmd_wink_mp4.index("--driving_multiplier") + 1] == "0.9"
+    assert cmd_wink_mp4[cmd_wink_mp4.index("--driving_multiplier") + 1] == "1.0"
 
     # wink + .pkl -> animation_region all
     cmd_wink_pkl, region_w_pkl, mult_w_pkl = engine._build_inference_cmd(
@@ -832,10 +853,10 @@ def test_liveportrait_cli_engine_builds_anime_motion_args(tmp_path: Path) -> Non
         motion="wink",
     )
     assert region_w_pkl == "all"
-    assert mult_w_pkl == pytest.approx(0.9)
+    assert mult_w_pkl == pytest.approx(1.0)
     assert cmd_wink_pkl[cmd_wink_pkl.index("--animation_region") + 1] == "all"
 
-    # nod + .mp4 -> animation_region pose, multiplier 0.85
+    # nod + .mp4 -> animation_region pose, multiplier 0.95
     cmd_nod_mp4, region_n_mp4, mult_n_mp4 = engine._build_inference_cmd(
         script_path=script_path,
         input_path=input_path,
@@ -844,7 +865,7 @@ def test_liveportrait_cli_engine_builds_anime_motion_args(tmp_path: Path) -> Non
         motion="nod",
     )
     assert region_n_mp4 == "pose"
-    assert mult_n_mp4 == pytest.approx(0.85)
+    assert mult_n_mp4 == pytest.approx(0.95)
     assert cmd_nod_mp4[cmd_nod_mp4.index("--animation_region") + 1] == "pose"
     assert engine.subprocess_timeout_sec == pytest.approx(85.0)
 
@@ -892,3 +913,231 @@ async def test_worker_failure_logs_warning_without_token(
     ]
     assert any("ERR_INFERENCE_FAILED" in msg and "failed" in msg for msg in warning_logs)
     assert all(_TEST_TOKEN not in msg for msg in warning_logs)
+
+
+# ---------------------------------------------------------------------------
+# 9. P0 + P2 + P3：常驻显存引擎与 GPU + 2.5D 混合后处理核心逻辑离线测试
+# ---------------------------------------------------------------------------
+async def test_liveportrait_resident_engine_reuse_oom_and_fallback(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    lp_dir = tmp_path / "lp_local"
+    lp_dir.mkdir(parents=True)
+    (lp_dir / "inference.py").write_text("# stub\n", encoding="utf-8")
+
+    generate_anime_motion_templates(tmp_path / "driving_templates")
+    input_png = tmp_path / "src.png"
+    input_png.write_bytes(_make_sample_png())
+
+    factory_calls = 0
+    seen_configs: list[dict[str, Any]] = []
+    seen_args: list[Any] = []
+    oom_next = False
+
+    class _FakePipeline:
+        def __init__(self) -> None:
+            self.live_portrait_wrapper = SimpleNamespace(
+                inference_cfg=SimpleNamespace(
+                    flag_do_crop=False,
+                    flag_stitching=False,
+                    flag_pasteback=False,
+                    flag_relative_motion=False,
+                    driving_option="pose-friendly",
+                    flag_normalize_lip=True,
+                    animation_region="lip",
+                    driving_multiplier=0.1,
+                )
+            )
+            self.cropper = SimpleNamespace(
+                crop_cfg=SimpleNamespace(scale=1.5, det_thresh=0.5)
+            )
+
+        def execute(self, args: Any) -> tuple[str, str]:
+            inf = self.live_portrait_wrapper.inference_cfg
+            crop = self.cropper.crop_cfg
+            seen_args.append(args)
+            seen_configs.append(
+                {
+                    "flag_normalize_lip": inf.flag_normalize_lip,
+                    "animation_region": inf.animation_region,
+                    "driving_multiplier": inf.driving_multiplier,
+                    "scale": crop.scale,
+                    "det_thresh": crop.det_thresh,
+                }
+            )
+            if oom_next:
+                raise RuntimeError("CUDA out of memory during execute")
+            out_dir = Path(args.output_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            wfp = out_dir / "result.mp4"
+            wfp_concat = out_dir / "result_concat.mp4"
+            wfp.write_bytes(b"FAKE_GPU_MP4")
+            wfp_concat.write_bytes(b"FAKE_CONCAT_MP4")
+            return str(wfp), str(wfp_concat)
+
+    def _factory(path: Path) -> _FakePipeline:
+        nonlocal factory_calls
+        assert path == lp_dir
+        factory_calls += 1
+        return _FakePipeline()
+
+    resident = LivePortraitResidentEngine(
+        drive_root=tmp_path,
+        liveportrait_dir=lp_dir,
+        enable_hybrid_postprocess=False,
+        pipeline_factory=_factory,
+    )
+
+    out1 = tmp_path / "job1" / "out1.mp4"
+    out2 = tmp_path / "job2" / "out2.mp4"
+    await resident.render(
+        input_path=input_png,
+        output_path=out1,
+        motion="wink",
+        output_format="mp4",
+        max_image_side=720,
+        driving_template=None,
+    )
+    await resident.render(
+        input_path=input_png,
+        output_path=out2,
+        motion="idle",
+        output_format="mp4",
+        max_image_side=720,
+        driving_template=None,
+    )
+
+    # 连续两次渲染仅初始化一次 pipeline，且动态热更新 inference_cfg / crop_cfg
+    assert factory_calls == 1
+    assert out1.read_bytes() == b"FAKE_GPU_MP4"
+    assert out2.read_bytes() == b"FAKE_GPU_MP4"
+    assert not (out1.parent / "lp_out" / "result_concat.mp4").exists()
+    assert len(seen_args) == 2
+    for req_args in seen_args:
+        assert req_args.source == str(input_png)
+        assert req_args.driving.endswith(".pkl")
+        assert Path(req_args.output_dir).is_dir()
+        assert req_args.flag_crop_driving_video is False
+        assert req_args.audio_priority == "driving"
+    assert seen_configs == [
+        {
+            "flag_normalize_lip": False,
+            "animation_region": "all",
+            "driving_multiplier": 1.0,
+            "scale": 2.45,
+            "det_thresh": 0.1,
+        },
+        {
+            "flag_normalize_lip": False,
+            "animation_region": "all",
+            "driving_multiplier": 0.95,
+            "scale": 2.45,
+            "det_thresh": 0.1,
+        },
+    ]
+
+    # CUDA OOM 触发 unload() 并抛出 GpuOomError
+    oom_next = True
+    with pytest.raises(GpuOomError):
+        await resident.render(
+            input_path=input_png,
+            output_path=tmp_path / "job3" / "out3.mp4",
+            motion="nod",
+            output_format="mp4",
+            max_image_side=720,
+            driving_template=None,
+        )
+    assert resident._pipeline is None
+
+    # 非 OOM 初始化失败时透明回退 fallback_cli_engine
+    fallback_cli = _MockLivePortraitEngine(output_bytes=b"CLI_FALLBACK_MP4")
+
+    def _broken_factory(path: Path) -> Any:
+        del path
+        raise ImportError("missing LivePortrait module")
+
+    resident_fallback = LivePortraitResidentEngine(
+        drive_root=tmp_path,
+        liveportrait_dir=lp_dir,
+        enable_hybrid_postprocess=False,
+        fallback_cli_engine=fallback_cli,  # type: ignore[arg-type]
+        pipeline_factory=_broken_factory,
+    )
+    out_fb = tmp_path / "job_fb" / "out.mp4"
+    await resident_fallback.render(
+        input_path=input_png,
+        output_path=out_fb,
+        motion="blink",
+        output_format="mp4",
+        max_image_side=720,
+        driving_template=None,
+    )
+    assert len(fallback_cli.calls) == 1
+    assert out_fb.read_bytes() == b"CLI_FALLBACK_MP4"
+
+
+def test_hybrid_25d_postprocess_masks_and_face_protection() -> None:
+    import cv2
+
+    h, w = 128, 128
+    base = np.full((h, w, 3), 80, dtype=np.uint8)
+    # 身体区域添加纹理与高光，用于验证 2.5D 变形与高光星芒严格落在 body_mask 内
+    base[85:120, 10:118] = (140, 110, 180)
+    base[100:112, 15:28] = (245, 245, 245)
+    # 人脸中心添加精细对比条纹（模拟睫毛/刘海）
+    base[35:65, 45:83] = (190, 175, 165)
+    base[48:52, 50:78] = (30, 30, 40)
+
+    moved = base.copy()
+    moved[38:62, 48:80] = (230, 120, 120)
+
+    face_mask, body_mask, sparkle_mask, face_cx, face_cy = _compute_hybrid_masks(
+        [base, moved], base, np, cv2
+    )
+    assert 0.35 <= face_cx <= 0.65
+    assert 0.25 <= face_cy <= 0.55
+    assert float(face_mask[50, 64]) > 0.8
+    assert float(body_mask[50, 64]) < 0.2
+    assert float(body_mask[105, 20]) > 0.9
+    assert float(sparkle_mask[105, 20]) > 0.1
+    assert float(sparkle_mask[50, 64]) < 0.05
+
+    proc_sharp = _HybridPostProcessor(
+        height=h,
+        width=w,
+        face_mask=face_mask,
+        body_mask=body_mask,
+        sparkle_mask=sparkle_mask,
+        face_cx=face_cx,
+        face_cy=face_cy,
+        np_mod=np,
+        cv2_mod=cv2,
+        enable_face_clarity=True,
+        strength=1.0,
+    )
+    proc_plain = _HybridPostProcessor(
+        height=h,
+        width=w,
+        face_mask=face_mask,
+        body_mask=body_mask,
+        sparkle_mask=sparkle_mask,
+        face_cx=face_cx,
+        face_cy=face_cy,
+        np_mod=np,
+        cv2_mod=cv2,
+        enable_face_clarity=False,
+        strength=1.0,
+    )
+
+    out_sharp = proc_sharp.process_frame(base, phase=1.2)
+    out_plain = proc_plain.process_frame(base, phase=1.2)
+    assert out_sharp.shape == (h, w, 3)
+    assert out_sharp.dtype == np.uint8
+
+    # 选择性面部锐化确实增强了人脸区域边缘对比度
+    face_diff = np.abs(out_sharp[35:65, 45:83].astype(np.float32) - out_plain[35:65, 45:83])
+    assert float(np.max(face_diff)) > 0.5
+
+    # 身体区域发生明显 2.5D 呼吸/波浪位移或高光微闪变化
+    body_delta = np.abs(out_plain[85:120, 10:118].astype(np.float32) - base[85:120, 10:118])
+    assert float(np.mean(body_delta)) > 0.5
