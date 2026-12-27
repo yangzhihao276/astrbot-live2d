@@ -19,11 +19,9 @@ from core.config import PluginConfig
 from core.local_engine import (
     Local25DEngine,
     LocalRenderOptions,
-    _apply_smile_lift,
+    _compute_frame_maps,
     _detect_frontal_face,
-    _FaceRegion,
     _prepare_render_state,
-    _render_frame,
 )
 from core.media_utils import MediaProcessor, TempStorageCleaner
 from core.models import EngineKind, MotionPreset, OutputFormat
@@ -478,25 +476,123 @@ async def test_atmosphere_toggle_and_loop_closure(tmp_path: Path) -> None:
     assert loop_diff_on < mid_diff_on
 
 
-def test_smile_lift_guards_no_face_and_fixes_attenuation(tmp_path: Path) -> None:
-    src = _save_non_frontal_background(tmp_path / "no_face.png", 256, 256)
-    state = _prepare_render_state(src, MotionPreset.SMILE, LocalRenderOptions())
+def _save_anime_contrast_sample(
+    path: Path,
+    *,
+    bg_color: tuple[int, int, int],
+    width: int = 320,
+    height: int = 320,
+) -> Path:
+    """生成浅色脸颊 + 深色五官的合成二次元立绘（可切换浅/深背景测试反相视差撕裂）。"""
+    canvas = np.full((height, width, 3), bg_color, dtype=np.uint8)
+    cx, cy = width // 2, int(height * 0.38)
+    # 外围长发与肩部衣领
+    cv2.ellipse(
+        canvas,
+        (cx, int(height * 0.88)),
+        (int(width * 0.34), int(height * 0.24)),
+        0,
+        0,
+        360,
+        (70, 95, 165),
+        -1,
+    )
+    cv2.ellipse(
+        canvas,
+        (cx, cy + 12),
+        (int(width * 0.27), int(height * 0.34)),
+        0,
+        0,
+        360,
+        (48, 42, 68),
+        -1,
+    )
+    # 浅色脸颊
+    cv2.ellipse(
+        canvas,
+        (cx, cy),
+        (int(width * 0.17), int(height * 0.20)),
+        0,
+        0,
+        360,
+        (250, 232, 220),
+        -1,
+    )
+    # 高对比深色五官（旧版 Sobel 梯度乘子与反相视差会在此处产生最严重撕裂）
+    eye_dx = int(width * 0.065)
+    eye_y = cy - int(height * 0.02)
+    for sx in (-1, 1):
+        ex = cx + sx * eye_dx
+        cv2.ellipse(canvas, (ex, eye_y), (14, 12), 0, 0, 360, (24, 24, 38), -1)
+        cv2.circle(canvas, (ex - 4, eye_y - 3), 3, (255, 255, 255), -1)
+    cv2.ellipse(canvas, (cx, cy + int(height * 0.085)), (10, 4), 0, 0, 180, (120, 60, 70), 2)
+    Image.fromarray(canvas).save(path, format="PNG")
+    return path
 
-    # 1. face=None 时严禁误揉衣物或背景
-    state.face = None
-    np.copyto(state.map_x, state.base_x)
-    np.copyto(state.map_y, state.base_y)
-    _apply_smile_lift(state, 1.0)
-    assert np.array_equal(state.map_x, state.base_x)
-    assert np.array_equal(state.map_y, state.base_y)
 
-    # 2. 检出正脸时嘴角最大上扬显著 >= 2.0 px（验证 4/27 衰减 Bug 已修复）
-    state.face = _FaceRegion(x=68, y=44, w=120, h=140, eyes=())
-    np.copyto(state.map_x, state.base_x)
-    np.copyto(state.map_y, state.base_y)
-    _apply_smile_lift(state, 1.0)
-    max_corner_lift = float(np.max(state.map_y - state.base_y))
-    assert max_corner_lift >= 2.0, f"Expected smile corner lift >= 2.0px, got {max_corner_lift}"
+@pytest.mark.parametrize(
+    "bg_color",
+    [
+        (242, 246, 252),  # 浅色背景 + 浅色人脸 + 深色五官
+        (26, 30, 44),     # 深色背景 + 浅色人脸 + 深色五官
+    ],
+)
+@pytest.mark.parametrize(
+    "motion",
+    [
+        MotionPreset.IDLE,
+        MotionPreset.BLINK,
+        MotionPreset.SMILE,
+        MotionPreset.NOD,
+        MotionPreset.WINK,
+    ],
+)
+def test_rigid_face_protection_zero_shear_and_tearing(
+    tmp_path: Path,
+    bg_color: tuple[int, int, int],
+    motion: MotionPreset,
+) -> None:
+    """硬保证：浅/深背景及 5 种动作下，脸部保护核心内严格为纯 2D 相似变换（零错切/撕裂）。"""
+    tag = "light" if bg_color[0] > 128 else "dark"
+    src = _save_anime_contrast_sample(
+        tmp_path / f"anime_{tag}.png", bg_color=bg_color, width=280, height=280
+    )
+    opts = LocalRenderOptions(fps=12, duration_sec=2.0, enable_atmosphere=False)
+    state = _prepare_render_state(src, motion, opts)
+
+    # 非刚体权重在 face_core_mask 内严格为 0.0；刚体权重严格恒为 1.0
+    core = state.face_core_mask > 0.5
+    assert bool(np.any(core))
+    assert float(np.max(state.nonrigid_mask[core])) == 0.0
+    assert float(np.max(state.chest_weight[core])) == 0.0
+    assert float(np.max(state.hair_weight[core])) == 0.0
+    assert float(np.min(state.rigid_weight[core])) == 1.0
+    assert float(np.max(state.rigid_weight[core])) == 1.0
+
+    # 验证映射场在 face_core_mask 内符合精确 2D 相似变换 (误差 < 1e-3 px)
+    ys, xs = np.nonzero(core)
+    xs_f = xs.astype(np.float64)
+    ys_f = ys.astype(np.float64)
+    design = np.zeros((2 * len(xs_f), 4), dtype=np.float64)
+    design[: len(xs_f), 0] = xs_f
+    design[: len(xs_f), 1] = -ys_f
+    design[: len(xs_f), 2] = 1.0
+    design[len(xs_f) :, 0] = ys_f
+    design[len(xs_f) :, 1] = xs_f
+    design[len(xs_f) :, 3] = 1.0
+
+    for frame_idx in (0, 5, 11, 17, 23):
+        _compute_frame_maps(state, frame_idx)
+        mx = state.map_x[core].astype(np.float64)
+        my = state.map_y[core].astype(np.float64)
+        rhs = np.concatenate([mx, my])
+        params, _, _, _ = np.linalg.lstsq(design, rhs, rcond=None)
+        pred = design @ params
+        max_residual = float(np.max(np.abs(rhs - pred)))
+        assert max_residual < 1e-3, (
+            f"Non-rigid distortion detected inside face_core_mask "
+            f"(bg={tag}, motion={motion.value}, frame={frame_idx}): residual={max_residual:.6f}px"
+        )
 
 
 @pytest.mark.parametrize(
@@ -523,30 +619,20 @@ def test_matting_and_max_strength_keep_positive_jacobian(
     )
     state = _prepare_render_state(src, MotionPreset.WINK, opts)
 
-    # 排除刻意做眼睑闭合压缩变形的眼部 ROI（闭合时眼睑垂直采样梯度天然收敛至负值）
-    check_mask = np.ones((state.height, state.width), dtype=bool)
-    if state.face is not None:
-        for eye in state.face.eyes:
-            x0 = max(0, int(eye.cx - eye.rx * 1.8))
-            x1 = min(state.width, int(eye.cx + eye.rx * 1.8))
-            y0 = max(0, int(eye.cy - eye.ry * 2.2))
-            y1 = min(state.height, int(eye.cy + eye.ry * 2.2))
-            check_mask[y0:y1, x0:x1] = False
-
     min_det = float("inf")
     for frame_idx in range(state.total_frames):
-        _render_frame(state, frame_idx)
+        _compute_frame_maps(state, frame_idx)
         dmx_dy, dmx_dx = np.gradient(state.map_x)
         dmy_dy, dmy_dx = np.gradient(state.map_y)
         det = dmx_dx * dmy_dy - dmx_dy * dmy_dx
-        min_det = min(min_det, float(det[check_mask].min()))
+        min_det = min(min_det, float(det.min()))
 
     assert min_det > 0.0, (
         f"Detected local folding (det={min_det:.4f}) for "
         f"enable_matting={enable_matting}, motion_strength={motion_strength}"
     )
-    if enable_matting and motion_strength <= 1.0:
-        assert min_det > 0.35, f"Expected smooth matting Jacobian > 0.35, got {min_det:.4f}"
+    if motion_strength <= 1.0:
+        assert min_det > 0.5, f"Expected smooth Jacobian > 0.5, got {min_det:.4f}"
 
 
 async def test_queue_manager_fallback_integration_with_real_local_engine(tmp_path: Path) -> None:

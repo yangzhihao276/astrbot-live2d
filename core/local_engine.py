@@ -1,23 +1,23 @@
-"""4C4G 纯本地 CPU 2.5D Live2D 风格降级渲染引擎（v2）。
+"""4C4G 纯本地 CPU 2.5D Live2D 风格降级渲染引擎（v3 严格刚体保脸版）。
 
 职责说明：
-- 严禁依赖 PyTorch 等重型框架，仅基于 `numpy` + `opencv-python-headless` + `Pillow`
+- 严禁依赖 `astrbot` 或 PyTorch 等重型框架，仅基于 `numpy` + `opencv-python-headless` + `Pillow`
   生成严格周期闭环（首尾无缝衔接）的平滑 2.5D 循环动效。
 - 内存与并发红线：
-  - 持有独立 `asyncio.Semaphore(1)` 串行门控（与 `QueueManager._local_semaphore` 独立且
-    加锁顺序固定，避免并发直接调用 `engine.render()` 时 OOM 或死锁）；
+  - 持有独立 `asyncio.Semaphore(1)` 串行门控；
   - 输入图像在 `asyncio.to_thread` 中按 `max_image_side` 等比缩放并向下对齐至偶数（>= 2）；
   - 全程采用 `float32` 预分配并复用 `map_x`/`map_y`/临时缓冲，禁止将 72 帧缓存入列表；
   - 逐帧通过 `asyncio.to_thread` 渲染并流式送入 `MediaProcessor`（FFmpeg `stdin`），
     720x720 72 帧峰值内存远低于 350MB。
-- v2 动效与护栏：
-  - 自适应软前景掩码（边界 Lab 背景色差 + Sobel 线条细节能量 + 温和肖像先验）与
-    加权人物重心定位；`enable_matting=True` 时融合 GrabCut（`5%/3%/90%/95%`）；
-  - 安全 Overscan + 呼吸推拉缩放 + 各向同性像素空间头身微倾摆（消除边缘镜像拉扯）；
-  - 双频行波发丝/衣摆飘拂（三角和差预计算相位，零逐帧全图 sin/cos）；
-  - 始终启用的前后景反相 2.5D 视差、胸腹呼吸与清晰区分的 5 种整数谐波无缝预设；
-  - 双级联 Haar 正脸检测护栏（default -> alt2）保护眨眼与修复后的嘴角微笑上扬；
-  - 可选柔和氛围光效（呼吸明暗脉动 + 18 颗自适应配色闭合循环微光粒子）。
+- v3 零畸变保脸架构：
+  - 彻底移除 Sobel 梯度乘子、`hair_flow_mask * 2.05` 放大、边界色差反相视差、
+    Haar 眼部径向挤压、硬编码微笑位点拉扯与 GrabCut 切脸风险；
+  - 人脸定位采用内存 `cv2.FileStorage` 加载 Haar 正脸级联，命中时外扩 `1.35x` 椭圆，
+    未命中时采用保守上中大保护椭圆（`cx=0.50, cy=0.36, rx=0.28, ry=0.26`）构造
+    `face_core_mask`；
+  - 硬不变量：`face_core_mask` 内部所有非刚体形变权重（发梢摆动、胸肩呼吸）严格等于 `0.0`，
+    且头部/上半身微倾采用全脸一致的精确纯刚体旋转 + 等比呼吸缩放 + 刚体悬浮微移
+    （数学上为严格 2D 相似变换，零错切、零撕裂、零五官畸变）。
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ class LocalRenderOptions:
     fps: int = 24
     duration_sec: float = 3.0
     max_image_side: int = 720
-    enable_matting: bool = False
+    enable_matting: bool = False  # 仅作签名兼容保留；v3 已禁用 GrabCut 防切脸
     motion_strength: float = 1.0
     enable_atmosphere: bool = True
     ffmpeg_threads: int = 2
@@ -104,25 +104,13 @@ class LocalRenderOptions:
 
 
 @dataclass(slots=True)
-class _EyeRegion:
-    """归一化到当前渲染分辨率的单个眼部局部变形区域。"""
-
-    cx: float
-    cy: float
-    rx: float
-    ry: float
-    side: str  # "left" or "right"
-
-
-@dataclass(slots=True)
-class _FaceRegion:
-    """检出的高置信度正脸区域。"""
+class _FaceBox:
+    """检出的高置信度正脸矩形框。"""
 
     x: int
     y: int
     w: int
     h: int
-    eyes: tuple[_EyeRegion, ...]
 
     @property
     def cx(self) -> float:
@@ -154,39 +142,32 @@ class _Particle:
 
 @dataclass(slots=True)
 class _RenderState:
-    """单次渲染复用的预计算网格与预分配帧缓冲。"""
+    """单次渲染复用的预计算刚体保护掩码与预分配缓冲。"""
 
     image_rgb: np.ndarray
     width: int
     height: int
     total_frames: int
     motion: MotionPreset
-    enable_matting: bool
     motion_strength: float
     enable_atmosphere: bool
-    fg_cx: float
-    fg_cy: float
     zoom_cx: float
     zoom_cy: float
     pivot_x: float
     pivot_y: float
+    chin_y: float
+    face: _FaceBox | None
+    face_core_mask: np.ndarray
+    nonrigid_mask: np.ndarray
+    rigid_weight: np.ndarray
+    chest_weight: np.ndarray
+    hair_weight: np.ndarray
+    hair_wave_y: np.ndarray
     base_x: np.ndarray
     base_y: np.ndarray
-    nx: np.ndarray
-    ny: np.ndarray
-    breathing_mask: np.ndarray
-    breathing_x_mask: np.ndarray
-    hair_flow_mask: np.ndarray
-    parallax_mask: np.ndarray
-    head_mask: np.ndarray
-    upper_tilt_mask: np.ndarray
-    cos_wp1: np.ndarray
-    sin_wp1: np.ndarray
-    cos_wp2: np.ndarray
-    sin_wp2: np.ndarray
     atmo_glow_mask: np.ndarray | None
+    atmo_tint: np.ndarray
     particles: tuple[_Particle, ...]
-    face: _FaceRegion | None
     map_x: np.ndarray
     map_y: np.ndarray
     tmp_buf: np.ndarray
@@ -249,201 +230,6 @@ def _load_and_prepare_image(path: Path, max_image_side: int) -> np.ndarray:
         return arr.copy()
 
 
-def _build_default_portrait_mask(nx: np.ndarray, ny: np.ndarray) -> np.ndarray:
-    """平滑中心人像软前景权重（兼容保留，同时作为自适应掩码温和先验）。"""
-    r2 = (nx / 0.72) ** 2 + ((ny - 0.05) / 0.92) ** 2
-    mask = np.clip(1.0 - r2 * 0.58, 0.0, 1.0).astype(np.float32)
-    np.multiply(mask, mask, out=mask)
-    return mask
-
-
-def _resize_to_thumb(image_rgb: np.ndarray, thumb_max: int = 160) -> np.ndarray:
-    h, w = image_rgb.shape[:2]
-    longest = max(w, h)
-    if longest > thumb_max:
-        scale = thumb_max / float(longest)
-        tw = max(8, round(w * scale))
-        th = max(8, round(h * scale))
-        return cv2.resize(image_rgb, (tw, th), interpolation=cv2.INTER_AREA)
-    return image_rgb
-
-
-def _compute_adaptive_foreground_mask(
-    image_rgb: np.ndarray,
-    nx: np.ndarray,
-    ny: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """在 `<= 160px` 缩略图上融合三项信号生成平滑自适应前景掩码与线条细节图。
-
-    返回 `(adaptive_fg, detail_soft)`，均为 `(h, w)` 的 `float32` 数组，取值 `[0, 1]`。
-    """
-    h, w = image_rgb.shape[:2]
-    if min(w, h) < 16:
-        default_mask = _build_default_portrait_mask(nx, ny)
-        return default_mask, np.full((h, w), 0.5, dtype=np.float32)
-
-    thumb_rgb = _resize_to_thumb(image_rgb, thumb_max=160)
-    th, tw = thumb_rgb.shape[:2]
-
-    # 1. 边界背景色差（上边 6%、左右两侧 4%，排除底部常接触肩颈衣领）
-    thumb_lab = cv2.cvtColor(thumb_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    top_h = max(1, int(round(th * 0.06)))
-    side_w = max(1, int(round(tw * 0.04)))
-    side_h = max(top_h, int(round(th * 0.78)))
-    mid_x = max(1, tw // 2)
-
-    left_samples = np.concatenate(
-        [
-            thumb_lab[:top_h, :mid_x].reshape(-1, 3),
-            thumb_lab[:side_h, :side_w].reshape(-1, 3),
-        ],
-        axis=0,
-    )
-    right_samples = np.concatenate(
-        [
-            thumb_lab[:top_h, mid_x:].reshape(-1, 3),
-            thumb_lab[:side_h, tw - side_w :].reshape(-1, 3),
-        ],
-        axis=0,
-    )
-    left_bg = np.median(left_samples, axis=0)
-    right_bg = np.median(right_samples, axis=0)
-
-    diff_left = np.linalg.norm(thumb_lab - left_bg, axis=2)
-    diff_right = np.linalg.norm(thumb_lab - right_bg, axis=2)
-    min_dist = np.minimum(diff_left, diff_right)
-    dist_floor = float(np.percentile(min_dist, 12))
-    dist_scale = max(24.0, float(np.percentile(min_dist, 92)) - dist_floor)
-    color_fg = np.clip((min_dist - dist_floor) / dist_scale, 0.0, 1.0).astype(np.float32)
-
-    # 2. 纹理/线稿细节能量（Sobel 梯度幅值柔和模糊归一化）
-    thumb_gray = cv2.cvtColor(thumb_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
-    grad_x = cv2.Sobel(thumb_gray, cv2.CV_32F, 1, 0, ksize=3)
-    grad_y = cv2.Sobel(thumb_gray, cv2.CV_32F, 0, 1, ksize=3)
-    grad_mag = np.hypot(grad_x, grad_y)
-    detail_k = max(5, min(15, int(min(tw, th) * 0.07)))
-    if detail_k % 2 == 0:
-        detail_k += 1
-    mag_soft = cv2.GaussianBlur(grad_mag, (detail_k, detail_k), sigmaX=0.0)
-    mag_scale = max(12.0, float(np.percentile(mag_soft, 95)))
-    detail_small = np.clip(mag_soft / mag_scale, 0.0, 1.0).astype(np.float32)
-
-    # 3. 融合视觉线索与温和肖像先验并大核平滑
-    visual_fg = np.clip(0.58 * color_fg + 0.42 * detail_small, 0.0, 1.0)
-    t_half_w = max(1.0, (tw - 1) * 0.5)
-    t_half_h = max(1.0, (th - 1) * 0.5)
-    tx = (np.arange(tw, dtype=np.float32) - t_half_w) / t_half_w
-    ty = (np.arange(th, dtype=np.float32) - t_half_h) / t_half_h
-    tnx, tny = np.meshgrid(tx, ty)
-    portrait_prior = _build_default_portrait_mask(tnx, tny)
-
-    fg_small = np.clip(0.32 * portrait_prior + 0.68 * visual_fg, 0.0, 1.0).astype(np.float32)
-    smooth_k = max(9, min(25, int(min(tw, th) * 0.13)))
-    if smooth_k % 2 == 0:
-        smooth_k += 1
-    fg_small = cv2.GaussianBlur(fg_small, (smooth_k, smooth_k), sigmaX=0.0)
-    np.clip(fg_small, 0.0, 1.0, out=fg_small)
-
-    fg_full = cv2.resize(fg_small, (w, h), interpolation=cv2.INTER_LINEAR)
-    detail_full = cv2.resize(detail_small, (w, h), interpolation=cv2.INTER_LINEAR)
-    np.clip(fg_full, 0.0, 1.0, out=fg_full)
-    np.clip(detail_full, 0.0, 1.0, out=detail_full)
-    return fg_full.astype(np.float32, copy=False), detail_full.astype(np.float32, copy=False)
-
-
-def _compute_lightweight_foreground_mask(
-    image_rgb: np.ndarray,
-    nx: np.ndarray,
-    ny: np.ndarray,
-    adaptive_fg: np.ndarray | None = None,
-) -> np.ndarray:
-    """低分辨率（<= 160px）GrabCut 轻量前景软掩码，与自适应前景平滑融合。"""
-    fallback_fg = (
-        adaptive_fg if adaptive_fg is not None else _build_default_portrait_mask(nx, ny)
-    )
-    h, w = image_rgb.shape[:2]
-    if min(w, h) < 16:
-        return fallback_fg
-
-    thumb_rgb = _resize_to_thumb(image_rgb, thumb_max=160)
-    th, tw = thumb_rgb.shape[:2]
-
-    try:
-        thumb_bgr = cv2.cvtColor(thumb_rgb, cv2.COLOR_RGB2BGR)
-        gc_mask = np.zeros((th, tw), dtype=np.uint8)
-        bgd_model = np.zeros((1, 65), dtype=np.float64)
-        fgd_model = np.zeros((1, 65), dtype=np.float64)
-        # 宽松边距 (5% w, 3% h, 90% w, 95% h)，避免裁切左侧/顶部发丝
-        rx = max(1, int(round(tw * 0.05)))
-        ry = max(1, int(round(th * 0.03)))
-        rw = max(2, int(round(tw * 0.90)))
-        rh = max(2, int(round(th * 0.95)))
-        if rx + rw >= tw:
-            rw = max(1, tw - rx - 1)
-        if ry + rh >= th:
-            rh = max(1, th - ry - 1)
-
-        cv2.grabCut(
-            thumb_bgr,
-            gc_mask,
-            (rx, ry, rw, rh),
-            bgd_model,
-            fgd_model,
-            iterCount=3,
-            mode=cv2.GC_INIT_WITH_RECT,
-        )
-        fg_small = np.where(
-            (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
-            1.0,
-            0.0,
-        ).astype(np.float32)
-
-        coverage = float(fg_small.mean())
-        if coverage < 0.05 or coverage > 0.97:
-            return fallback_fg
-
-        # 在 <= 160px 缩略图上先做大核高斯平滑再上采样：省 CPU 且消除硬边导致的 Jacobian 折叠
-        smooth_k = max(15, min(35, int(min(tw, th) * 0.18)))
-        if smooth_k % 2 == 0:
-            smooth_k += 1
-        fg_small = cv2.GaussianBlur(fg_small, (smooth_k, smooth_k), sigmaX=0.0)
-        np.clip(fg_small, 0.0, 1.0, out=fg_small)
-        fg_soft = cv2.resize(fg_small, (w, h), interpolation=cv2.INTER_LINEAR)
-        np.clip(fg_soft, 0.0, 1.0, out=fg_soft)
-
-        blended = 0.65 * fg_soft + 0.35 * fallback_fg
-        np.clip(blended, 0.0, 1.0, out=blended)
-        return blended.astype(np.float32, copy=False)
-    except (cv2.error, ValueError, RuntimeError):
-        return fallback_fg
-
-
-def _compute_foreground_centroid(
-    fg_mask: np.ndarray,
-    base_x: np.ndarray,
-    base_y: np.ndarray,
-    face: _FaceRegion | None,
-    width: int,
-    height: int,
-) -> tuple[float, float]:
-    """计算前景加权人物重心（结合检出人脸中心并钳位至安全区域）。"""
-    weight_sum = float(fg_mask.sum())
-    if weight_sum > 1e-3:
-        cx = float((fg_mask * base_x).sum() / weight_sum)
-        cy = float((fg_mask * base_y).sum() / weight_sum)
-    else:
-        cx = width * 0.5
-        cy = height * 0.48
-
-    if face is not None:
-        cx = 0.45 * cx + 0.55 * face.cx
-        cy = 0.45 * cy + 0.55 * (face.cy + face.h * 0.12)
-
-    cx = min(width * 0.72, max(width * 0.28, cx))
-    cy = min(height * 0.64, max(height * 0.28, cy))
-    return cx, cy
-
-
 def _get_cascade_path(filename: str) -> Path | None:
     cv_data = getattr(cv2, "data", None)
     haarcascades = getattr(cv_data, "haarcascades", None)
@@ -454,7 +240,7 @@ def _get_cascade_path(filename: str) -> Path | None:
 
 
 def _load_cascade(filename: str) -> cv2.CascadeClassifier | None:
-    """Unicode 路径安全地加载 OpenCV Haar 级联 XML（规避 Windows 中文路径读取失败）。"""
+    """Unicode 路径安全地内存加载 OpenCV Haar 级联 XML（规避 Windows 中文路径读取失败）。"""
     cascade_path = _get_cascade_path(filename)
     if cascade_path is None:
         return None
@@ -483,13 +269,13 @@ def _pick_best_face_candidate(
     scale: float,
     width: int,
     height: int,
-) -> tuple[int, int, int, int] | None:
-    """对 Haar 检测候选框施加严格几何护栏并挑选最大合法正脸。"""
+) -> _FaceBox | None:
+    """对 Haar 候选框施加严格尺寸/比例/居中护栏，过滤噪声误检。"""
     if len(candidates) == 0:
         return None
 
     inv_scale = 1.0 / scale
-    best_face: tuple[int, int, int, int] | None = None
+    best_face: _FaceBox | None = None
     best_area = 0
     for fx_s, fy_s, fw_s, fh_s in candidates:
         fx = int(round(fx_s * inv_scale))
@@ -512,12 +298,12 @@ def _pick_best_face_candidate(
         area = fw * fh
         if area > best_area:
             best_area = area
-            best_face = (fx, fy, fw, fh)
+            best_face = _FaceBox(x=fx, y=fy, w=fw, h=fh)
     return best_face
 
 
-def _detect_frontal_face(image_rgb: np.ndarray) -> _FaceRegion | None:
-    """高置信度正脸与双眼检测护栏（优先 default，未命中时尝试 alt2）。"""
+def _detect_frontal_face(image_rgb: np.ndarray) -> _FaceBox | None:
+    """高置信度正脸定位（仅用于确定硬保护椭圆；未命中时退回保守上中保护椭圆）。"""
     h, w = image_rgb.shape[:2]
     if min(w, h) < 48:
         return None
@@ -538,7 +324,6 @@ def _detect_frontal_face(image_rgb: np.ndarray) -> _FaceRegion | None:
     gray_eq = cv2.equalizeHist(gray)
     min_face_side = max(24, int(min(dw, dh) * 0.16))
 
-    best_face: tuple[int, int, int, int] | None = None
     for cascade_name in (
         "haarcascade_frontalface_default.xml",
         "haarcascade_frontalface_alt2.xml",
@@ -557,129 +342,65 @@ def _detect_frontal_face(image_rgb: np.ndarray) -> _FaceRegion | None:
             continue
         best_face = _pick_best_face_candidate(candidates, scale, w, h)
         if best_face is not None:
-            break
-
-    if best_face is None:
-        return None
-
-    fx, fy, fw, fh = best_face
-    eyes = _detect_eye_pair(gray_eq, best_face, scale)
-    if not eyes:
-        # 严格几何回退：仅当正脸框已通过 minNeighbors=5 与全部几何护栏时
-        # 才估计对称双眼局部区域（避免侧颜产生鬼畜黑块）。
-        eyes = (
-            _EyeRegion(
-                cx=fx + fw * 0.32,
-                cy=fy + fh * 0.39,
-                rx=max(4.0, fw * 0.13),
-                ry=max(3.0, fh * 0.075),
-                side="left",
-            ),
-            _EyeRegion(
-                cx=fx + fw * 0.68,
-                cy=fy + fh * 0.39,
-                rx=max(4.0, fw * 0.13),
-                ry=max(3.0, fh * 0.075),
-                side="right",
-            ),
-        )
-    return _FaceRegion(x=fx, y=fy, w=fw, h=fh, eyes=eyes)
+            return best_face
+    return None
 
 
-def _detect_eye_pair(
-    gray_eq: np.ndarray,
-    face_box: tuple[int, int, int, int],
-    scale: float,
-) -> tuple[_EyeRegion, ...]:
-    eye_cascade = _load_cascade("haarcascade_eye.xml")
-    if eye_cascade is None:
-        return ()
+def _build_rigid_face_protection(
+    width: int,
+    height: int,
+    face: _FaceBox | None,
+) -> tuple[np.ndarray, np.ndarray, float, float, float, float, float]:
+    """构建人脸硬刚体保护核心与安全外围非刚体权重。
 
-    fx, fy, fw, fh = face_box
-    roi_x0 = max(0, int(round(fx * scale)))
-    roi_y0 = max(0, int(round((fy + fh * 0.15) * scale)))
-    roi_x1 = min(gray_eq.shape[1], int(round((fx + fw) * scale)))
-    roi_y1 = min(gray_eq.shape[0], int(round((fy + fh * 0.62) * scale)))
-    if roi_x1 - roi_x0 < 16 or roi_y1 - roi_y0 < 10:
-        return ()
+    返回 `(face_core_mask, nonrigid_mask, prot_cx, prot_cy, prot_rx, prot_ry, chin_y)`。
+    硬不变量：`nonrigid_mask[face_core_mask > 0.5]` 严格等于 `0.0`。
+    """
+    if face is not None:
+        prot_cx = face.cx
+        prot_cy = face.cy
+        prot_rx = max(4.0, face.w * 0.5 * 1.35)
+        prot_ry = max(4.0, face.h * 0.5 * 1.35)
+        chin_y = float(min(height - 1.0, face.y + face.h))
+    else:
+        # 未检出正脸（如 28° 歪头二次元立绘）：保守上中大保护椭圆
+        prot_cx = width * 0.50
+        prot_cy = height * 0.36
+        prot_rx = max(4.0, width * 0.28)
+        prot_ry = max(4.0, height * 0.26)
+        chin_y = float(min(height - 1.0, prot_cy + prot_ry * 0.85))
 
-    roi = gray_eq[roi_y0:roi_y1, roi_x0:roi_x1]
-    try:
-        raw_eyes = eye_cascade.detectMultiScale(
-            roi,
-            scaleFactor=1.08,
-            minNeighbors=4,
-            minSize=(
-                max(8, int((roi_x1 - roi_x0) * 0.12)),
-                max(6, int((roi_y1 - roi_y0) * 0.12)),
-            ),
-        )
-    except cv2.error:
-        return ()
-
-    if len(raw_eyes) < 2:
-        return ()
-
-    inv_scale = 1.0 / scale
-    parsed: list[tuple[float, float, float, float]] = []
-    for ex_s, ey_s, ew_s, eh_s in raw_eyes:
-        ex = (roi_x0 + ex_s) * inv_scale
-        ey = (roi_y0 + ey_s) * inv_scale
-        ew = ew_s * inv_scale
-        eh = eh_s * inv_scale
-        if not (0.10 * fw <= ew <= 0.42 * fw and 0.08 * fh <= eh <= 0.35 * fh):
-            continue
-        parsed.append((ex + ew * 0.5, ey + eh * 0.5, ew * 0.52, eh * 0.42))
-
-    if len(parsed) < 2:
-        return ()
-
-    mid_x = fx + fw * 0.5
-    left_cands = [e for e in parsed if e[0] < mid_x]
-    right_cands = [e for e in parsed if e[0] >= mid_x]
-    if not left_cands or not right_cands:
-        return ()
-
-    best_pair: tuple[
-        tuple[float, float, float, float],
-        tuple[float, float, float, float],
-    ] | None = None
-    best_score = float("inf")
-    for le in left_cands:
-        for re in right_cands:
-            y_diff = abs(le[1] - re[1])
-            if y_diff > fh * 0.14:
-                continue
-            x_span = re[0] - le[0]
-            if not (fw * 0.18 <= x_span <= fw * 0.72):
-                continue
-            size_diff = abs(le[2] - re[2]) / max(le[2], re[2], 1.0)
-            if size_diff > 0.45:
-                continue
-            score = y_diff + size_diff * fh * 0.25
-            if score < best_score:
-                best_score = score
-                best_pair = (le, re)
-
-    if best_pair is None:
-        return ()
-
-    le, re = best_pair
-    return (
-        _EyeRegion(cx=le[0], cy=le[1], rx=max(4.0, le[2]), ry=max(3.0, le[3]), side="left"),
-        _EyeRegion(cx=re[0], cy=re[1], rx=max(4.0, re[2]), ry=max(3.0, re[3]), side="right"),
+    core_u8 = np.zeros((height, width), dtype=np.uint8)
+    cv2.ellipse(
+        core_u8,
+        (int(round(prot_cx)), int(round(prot_cy))),
+        (max(1, int(round(prot_rx))), max(1, int(round(prot_ry)))),
+        0.0,
+        0.0,
+        360.0,
+        255,
+        -1,
     )
+    face_core_mask = (core_u8 > 127).astype(np.float32)
+
+    feather_k = max(15, int(round(min(width, height) * 0.14)) | 1)
+    feathered = cv2.GaussianBlur(face_core_mask, (feather_k, feather_k), sigmaX=0.0)
+    feathered = np.maximum(feathered, face_core_mask)
+    nonrigid_mask = np.clip(1.0 - feathered, 0.0, 1.0).astype(np.float32)
+    # 硬不变量：脸部保护核心内严格零非刚体形变
+    nonrigid_mask[face_core_mask > 0.5] = 0.0
+    return face_core_mask, nonrigid_mask, prot_cx, prot_cy, prot_rx, prot_ry, chin_y
 
 
-def _extract_particle_tint(image_rgb: np.ndarray, fg_mask: np.ndarray) -> np.ndarray:
-    """从前景最亮 8% 像素提取主高光色并与白色柔和混合（0.62*white + 0.38*highlight）。"""
-    fg_pixels = image_rgb[fg_mask > 0.35]
-    if fg_pixels.shape[0] < 16:
-        fg_pixels = image_rgb.reshape(-1, 3)
-    if fg_pixels.shape[0] == 0:
+def _extract_particle_tint(image_rgb: np.ndarray) -> np.ndarray:
+    """从图像最亮 8% 像素提取柔和主高光色并与白色混合。"""
+    pixels_f = image_rgb.reshape(-1, 3).astype(np.float32)
+    if pixels_f.shape[0] == 0:
         return np.array([1.0, 1.0, 1.0], dtype=np.float32)
-
-    pixels_f = fg_pixels.astype(np.float32)
+    # 采样避免大图排序耗时
+    if pixels_f.shape[0] > 4096:
+        step = max(1, pixels_f.shape[0] // 4096)
+        pixels_f = pixels_f[::step]
     lum = 0.299 * pixels_f[:, 0] + 0.587 * pixels_f[:, 1] + 0.114 * pixels_f[:, 2]
     threshold = float(np.percentile(lum, 92))
     bright = pixels_f[lum >= threshold]
@@ -701,43 +422,40 @@ def _build_particles(
     avoid_rx: float,
     avoid_ry: float,
 ) -> tuple[_Particle, ...]:
-    """按 `(width, height, motion.value)` 确定性播种生成 18 颗避开五官的微光粒子。"""
+    """按 `(width, height, motion.value)` 确定性播种生成 18 颗严格避开保护脸区的微光粒子。"""
     digest = hashlib.blake2b(
         f"{width}x{height}:{motion.value}".encode("ascii"),
         digest_size=8,
     ).digest()
     rng = random.Random(int.from_bytes(digest, "big"))
-    scale_ref = float(max(width, height))
-    radius_scale = scale_ref / 720.0
+    radius_scale = float(max(width, height)) / 720.0
 
     particles: list[_Particle] = []
     for _ in range(_PARTICLE_COUNT):
-        x0 = rng.uniform(0.06 * width, 0.94 * width)
-        y0 = rng.uniform(0.06 * height, 0.92 * height)
-        for _attempt in range(18):
-            cand_x = rng.uniform(0.06 * width, 0.94 * width)
-            cand_y = rng.uniform(0.06 * height, 0.92 * height)
+        x0 = rng.uniform(0.05 * width, 0.95 * width)
+        y0 = rng.uniform(0.05 * height, 0.94 * height)
+        for _attempt in range(24):
+            cand_x = rng.uniform(0.05 * width, 0.95 * width)
+            cand_y = rng.uniform(0.05 * height, 0.94 * height)
             dx_n = (cand_x - avoid_cx) / max(1.0, avoid_rx)
             dy_n = (cand_y - avoid_cy) / max(1.0, avoid_ry)
-            if dx_n * dx_n + dy_n * dy_n >= 1.15:
+            if dx_n * dx_n + dy_n * dy_n >= 1.20:
                 x0, y0 = cand_x, cand_y
                 break
 
-        radius = max(1.6, rng.uniform(2.2, 7.2) * radius_scale)
-        amp_x = rng.uniform(0.012, 0.036) * width
-        amp_y = rng.uniform(0.012, 0.038) * height
+        radius = max(1.6, rng.uniform(2.2, 6.8) * radius_scale)
+        amp_x = rng.uniform(0.010, 0.032) * width
+        amp_y = rng.uniform(0.010, 0.034) * height
         freq_x = rng.choice((1, 2))
         freq_y = rng.choice((1, 2))
         phi_x = rng.uniform(0.0, 2.0 * math.pi)
         phi_y = rng.uniform(0.0, 2.0 * math.pi)
-        base_alpha = rng.uniform(0.16, 0.36)
+        base_alpha = rng.uniform(0.14, 0.30)
         tw_freq = rng.choice((1, 2))
         tw_phase = rng.uniform(0.0, 2.0 * math.pi)
 
-        # 微调每颗粒子亮色，呈现自然柔和闪烁层次
-        tone_jitter = rng.uniform(0.90, 1.06)
+        tone_jitter = rng.uniform(0.92, 1.06)
         p_color = np.clip(tint_rgb * tone_jitter, 0.0, 1.0).astype(np.float32)
-
         particles.append(
             _Particle(
                 x0=x0,
@@ -763,7 +481,7 @@ def _prepare_render_state(
     motion: MotionPreset,
     options: LocalRenderOptions,
 ) -> _RenderState:
-    """在工作线程中加载图像、预计算自适应掩码/物理场/波相位与全部可复用缓冲。"""
+    """在工作线程中加载图像并预计算严格保脸刚体权重与复用缓冲。"""
     image_rgb = _load_and_prepare_image(input_path, options.max_image_side)
     height, width = image_rgb.shape[:2]
 
@@ -771,85 +489,49 @@ def _prepare_render_state(
     ys = np.arange(height, dtype=np.float32)
     base_x, base_y = np.meshgrid(xs, ys)
 
-    half_w = max(1.0, (width - 1) * 0.5)
-    half_h = max(1.0, (height - 1) * 0.5)
-    nx = ((base_x - half_w) / half_w).astype(np.float32, copy=False)
-    ny = ((base_y - half_h) / half_h).astype(np.float32, copy=False)
-
-    # 1. 正脸检测与自适应软前景掩码
+    # 1. 高置信度正脸定位（未命中退回保守上中保护椭圆）+ 硬保护掩码
     face = _detect_frontal_face(image_rgb)
-    adaptive_fg, detail_soft = _compute_adaptive_foreground_mask(image_rgb, nx, ny)
-    if options.enable_matting:
-        fg_mask = _compute_lightweight_foreground_mask(
-            image_rgb, nx, ny, adaptive_fg=adaptive_fg
-        )
-    else:
-        fg_mask = adaptive_fg
+    (
+        face_core_mask,
+        nonrigid_mask,
+        prot_cx,
+        prot_cy,
+        prot_rx,
+        prot_ry,
+        chin_y,
+    ) = _build_rigid_face_protection(width, height, face)
 
-    fg_cx, fg_cy = _compute_foreground_centroid(fg_mask, base_x, base_y, face, width, height)
-    zoom_cx = fg_cx
-    zoom_cy = max(height * 0.14, fg_cy - 0.08 * height)
+    # 2. 呼吸缩放锚点与刚体旋转枢轴（位于下巴下方，模拟自然颈肩倾摆）
+    zoom_cx = float(width * 0.5)
+    zoom_cy = float(height * 0.72)
+    pivot_x = float(min(width - 1.0, max(0.0, prot_cx)))
+    pivot_y = float(min(height - 1.0, max(chin_y, height * 0.52)))
 
-    # 2. 颈胸微倾摆枢轴与上身旋转掩码
-    if face is not None:
-        pivot_x = float(min(width - 1.0, max(0.0, face.cx)))
-        pivot_y = float(min(height - 1.0, face.y + face.h * 1.15))
-    else:
-        pivot_x = fg_cx
-        pivot_y = float(min(height * 0.84, fg_cy + 0.24 * height))
+    # 3. 上半身/全脸一致纯刚体权重：
+    #    y <= chin_y 或 face_core_mask > 0.5 处严格等于 1.0（绝不在脸内产生角速度错切！），
+    #    仅在下巴以下平滑衰减至底部。
+    fade_start = max(chin_y, float(np.max(base_y[face_core_mask > 0.5])) + 1.0)
+    fade_span = max(float(height) - fade_start, float(height) * 0.25)
+    t_down = np.clip((base_y - np.float32(fade_start)) / np.float32(fade_span), 0.0, 1.0)
+    t_down = t_down * t_down * (np.float32(3.0) - np.float32(2.0) * t_down)
+    rigid_weight = (np.float32(1.0) - t_down).astype(np.float32)
+    rigid_weight[base_y <= chin_y] = 1.0
+    rigid_weight[face_core_mask > 0.5] = 1.0
 
-    t_tilt = np.clip(
-        (pivot_y - base_y + 0.22 * height) / max(1.0, 0.52 * height),
+    # 4. 严格下巴以下的胸肩呼吸权重（并乘 nonrigid_mask 保证脸核严格为零）
+    chest_start = chin_y + 0.06 * height
+    chest_ramp = np.clip(
+        (base_y - np.float32(chest_start)) / np.float32(max(0.20 * height, 1.0)),
         0.0,
         1.0,
     ).astype(np.float32)
-    t_tilt = t_tilt * t_tilt * (np.float32(3.0) - np.float32(2.0) * t_tilt)
-    upper_tilt_mask = (
-        (np.float32(0.18) + np.float32(0.82) * t_tilt)
-        * (np.float32(0.25) + np.float32(0.75) * fg_mask)
-    ).astype(np.float32, copy=False)
+    chest_ramp = chest_ramp * chest_ramp * (np.float32(3.0) - np.float32(2.0) * chest_ramp)
+    chest_weight = (chest_ramp * nonrigid_mask).astype(np.float32)
+    chest_weight[face_core_mask > 0.5] = 0.0
 
-    # 3. 胸腹呼吸软权重（锚定在前景重心下方，横向舒展严格围绕 fg_cx 对称展开）
-    breath_cy = min(height * 0.88, fg_cy + 0.24 * height)
-    breathing_mask = (
-        np.exp(
-            -(
-                ((base_x - fg_cx) / max(1.0, 0.34 * width)) ** 2
-                + ((base_y - breath_cy) / max(1.0, 0.28 * height)) ** 2
-            )
-        )
-        * (np.float32(0.35) + np.float32(0.65) * fg_mask)
-    ).astype(np.float32, copy=False)
-    breath_nx = (base_x - np.float32(fg_cx)) / np.float32(max(1.0, half_w))
-    breathing_x_mask = (breathing_mask * breath_nx).astype(np.float32, copy=False)
-
-    # 4. 头部/点头权重
-    if face is not None:
-        head_cx = face.cx
-        head_cy = face.cy
-        head_rx = max(width * 0.22, face.w * 1.15)
-        head_ry = max(height * 0.22, face.h * 1.15)
-    else:
-        head_cx = fg_cx
-        head_cy = max(height * 0.16, fg_cy - 0.16 * height)
-        head_rx = max(1.0, 0.30 * width)
-        head_ry = max(1.0, 0.32 * height)
-    head_mask = (
-        np.exp(-(((base_x - head_cx) / head_rx) ** 2 + ((base_y - head_cy) / head_ry) ** 2))
-        * (np.float32(0.30) + np.float32(0.70) * fg_mask)
-    ).astype(np.float32, copy=False)
-
-    # 5. 双频行波发丝/衣摆流动权重（保护核心五官，突出两侧长发/发梢/衣领飘带）
-    vert_flow = np.float32(0.45) + np.float32(0.55) * np.clip(
-        (ny + np.float32(0.85)) / np.float32(1.85), 0.0, 1.0
-    )
-    lat_flow = np.float32(0.55) + np.float32(0.45) * np.clip(
-        np.abs(base_x - np.float32(fg_cx)) / np.float32(max(1.0, 0.42 * width)),
-        0.0,
-        1.0,
-    )
-    margin_x = max(1.0, 0.05 * width)
-    margin_y = max(1.0, 0.05 * height)
+    # 5. 严格外围发梢/衣摆低频摆动权重（移除 Sobel 梯度乘子与 *2.05 放大！）
+    margin_x = max(1.0, 0.04 * width)
+    margin_y = max(1.0, 0.04 * height)
     edge_x = np.clip(
         np.minimum(base_x, np.float32(width - 1) - base_x) / np.float32(margin_x),
         0.0,
@@ -860,70 +542,28 @@ def _prepare_render_state(
         0.0,
         1.0,
     )
-    edge_fade = np.float32(0.25) + np.float32(0.75) * np.minimum(edge_x, edge_y)
+    edge_fade = np.minimum(edge_x, edge_y)
+    hair_weight = (nonrigid_mask * edge_fade).astype(np.float32)
+    hair_weight[face_core_mask > 0.5] = 0.0
 
-    if face is not None:
-        prot_cx, prot_cy = face.cx, face.cy
-        prot_rx = max(1.0, face.w * 0.58)
-        prot_ry = max(1.0, face.h * 0.62)
-        min_prot = np.float32(0.15)
-    else:
-        prot_cx = fg_cx
-        prot_cy = max(height * 0.16, fg_cy - 0.12 * height)
-        prot_rx = max(1.0, width * 0.17)
-        prot_ry = max(1.0, height * 0.20)
-        min_prot = np.float32(0.20)
-    fp_r2 = ((base_x - np.float32(prot_cx)) / np.float32(prot_rx)) ** 2 + (
-        (base_y - np.float32(prot_cy)) / np.float32(prot_ry)
-    ) ** 2
-    face_protect = np.float32(1.0) - (np.float32(1.0) - min_prot) * np.exp(
-        -fp_r2 * np.float32(1.15)
-    )
+    yn = base_y / np.float32(max(float(height - 1), 1.0))
+    hair_wave_y = (yn * np.float32(math.pi * 1.5)).astype(np.float32)
 
-    hair_flow_mask = (
-        np.sqrt(np.clip(fg_mask, 0.0, 1.0))
-        * (np.float32(0.45) + np.float32(0.55) * detail_soft)
-        * vert_flow
-        * lat_flow
-        * edge_fade
-        * face_protect
-        * np.float32(2.05)
-    )
-    np.clip(hair_flow_mask, 0.0, 1.0, out=hair_flow_mask)
-    hair_flow_mask = hair_flow_mask.astype(np.float32, copy=False)
-
-    # 预计算双频行波空间相位（零逐帧全图 np.sin / np.cos）
-    phase1 = (np.float32(-2.8) * ny + np.float32(0.85) * nx).astype(np.float32, copy=False)
-    phase2 = (np.float32(-5.2) * ny - np.float32(1.25) * nx).astype(np.float32, copy=False)
-    cos_wp1 = np.cos(phase1).astype(np.float32, copy=False)
-    sin_wp1 = np.sin(phase1).astype(np.float32, copy=False)
-    cos_wp2 = np.cos(phase2).astype(np.float32, copy=False)
-    sin_wp2 = np.sin(phase2).astype(np.float32, copy=False)
-
-    # 6. 前后景反相 2.5D 视差因子（无论 enable_matting 开关均生效）
-    if options.enable_matting:
-        parallax_mask = (np.float32(1.32) * fg_mask - np.float32(0.32)).astype(
-            np.float32, copy=False
-        )
-    else:
-        parallax_mask = (np.float32(1.30) * fg_mask - np.float32(0.30)).astype(
-            np.float32, copy=False
-        )
-
-    # 7. 可选柔和氛围光效（主体上中呼吸提亮 + 18 颗自适应配色粒子）
+    # 6. 可选柔和氛围光效（smile 使用略暖光感，其余保持清透中性高光）
     atmo_glow_mask: np.ndarray | None = None
+    atmo_tint = np.array([1.0, 1.0, 1.0], dtype=np.float32)
     particles: tuple[_Particle, ...] = ()
     if options.enable_atmosphere:
-        glow_cy = max(height * 0.12, fg_cy - 0.14 * height)
-        g_r2 = ((base_x - np.float32(fg_cx)) / np.float32(max(1.0, 0.44 * width))) ** 2 + (
-            (base_y - np.float32(glow_cy)) / np.float32(max(1.0, 0.46 * height))
+        g_r2 = ((base_x - np.float32(prot_cx)) / np.float32(max(1.0, 0.48 * width))) ** 2 + (
+            (base_y - np.float32(prot_cy)) / np.float32(max(1.0, 0.50 * height))
         ) ** 2
-        glow_field = np.exp(-g_r2 * np.float32(1.1))
-        # 主体上中部最高 +1.0，四周角落柔和呼应 -0.32
-        atmo_glow_mask = (glow_field * np.float32(1.32) - np.float32(0.32)).astype(
+        glow_field = np.exp(-g_r2 * np.float32(1.05))
+        atmo_glow_mask = (glow_field * np.float32(1.20) - np.float32(0.20)).astype(
             np.float32, copy=False
         )
-        tint_rgb = _extract_particle_tint(image_rgb, fg_mask)
+        if motion == MotionPreset.SMILE:
+            atmo_tint = np.array([1.06, 1.01, 0.94], dtype=np.float32)
+        tint_rgb = _extract_particle_tint(image_rgb)
         particles = _build_particles(
             width,
             height,
@@ -931,8 +571,8 @@ def _prepare_render_state(
             tint_rgb,
             avoid_cx=prot_cx,
             avoid_cy=prot_cy,
-            avoid_rx=max(width * 0.15, prot_rx * 1.15),
-            avoid_ry=max(height * 0.18, prot_ry * 1.15),
+            avoid_rx=max(width * 0.16, prot_rx * 1.08),
+            avoid_ry=max(height * 0.18, prot_ry * 1.08),
         )
 
     return _RenderState(
@@ -941,32 +581,25 @@ def _prepare_render_state(
         height=height,
         total_frames=options.total_frames,
         motion=motion,
-        enable_matting=options.enable_matting,
         motion_strength=options.motion_strength,
         enable_atmosphere=options.enable_atmosphere,
-        fg_cx=fg_cx,
-        fg_cy=fg_cy,
         zoom_cx=zoom_cx,
         zoom_cy=zoom_cy,
         pivot_x=pivot_x,
         pivot_y=pivot_y,
+        chin_y=chin_y,
+        face=face,
+        face_core_mask=face_core_mask,
+        nonrigid_mask=nonrigid_mask,
+        rigid_weight=rigid_weight,
+        chest_weight=chest_weight,
+        hair_weight=hair_weight,
+        hair_wave_y=hair_wave_y,
         base_x=base_x,
         base_y=base_y,
-        nx=nx,
-        ny=ny,
-        breathing_mask=breathing_mask,
-        breathing_x_mask=breathing_x_mask,
-        hair_flow_mask=hair_flow_mask,
-        parallax_mask=parallax_mask,
-        head_mask=head_mask,
-        upper_tilt_mask=upper_tilt_mask,
-        cos_wp1=cos_wp1,
-        sin_wp1=sin_wp1,
-        cos_wp2=cos_wp2,
-        sin_wp2=sin_wp2,
         atmo_glow_mask=atmo_glow_mask,
+        atmo_tint=atmo_tint,
         particles=particles,
-        face=face,
         map_x=np.empty((height, width), dtype=np.float32),
         map_y=np.empty((height, width), dtype=np.float32),
         tmp_buf=np.empty((height, width), dtype=np.float32),
@@ -976,83 +609,87 @@ def _prepare_render_state(
     )
 
 
-def _apply_eye_closure(
-    state: _RenderState,
-    eye: _EyeRegion,
-    closure: float,
-) -> None:
-    """仅在眼部局部 ROI 切片上施加平滑周期性闭合微变形（无黑块、零整帧分配）。"""
-    if closure <= 1e-4:
-        return
-    h, w = state.height, state.width
-    pad_x = eye.rx * 1.45
-    pad_y = eye.ry * 1.85
-    x0 = max(0, int(math.floor(eye.cx - pad_x)))
-    x1 = min(w, int(math.ceil(eye.cx + pad_x)))
-    y0 = max(0, int(math.floor(eye.cy - pad_y)))
-    y1 = min(h, int(math.ceil(eye.cy + pad_y)))
-    if x1 <= x0 or y1 <= y0:
-        return
+def _sample_local_motion_params(
+    motion: MotionPreset,
+    phase: float,
+) -> tuple[float, float, float, float, float]:
+    """返回 5 种严格闭环动作的纯刚体参数 `(zoom_delta, roll_deg, tx_norm, ty_norm, glow)`。
 
-    xs = (np.arange(x0, x1, dtype=np.float32) - np.float32(eye.cx)) / np.float32(pad_x)
-    ys = (np.arange(y0, y1, dtype=np.float32) - np.float32(eye.cy)) / np.float32(pad_y)
-    dx_norm, dy_norm = np.meshgrid(xs, ys)
-    r2 = dx_norm * dx_norm + dy_norm * dy_norm
-    weight = np.clip(1.0 - r2, 0.0, 1.0)
-    weight *= weight
-    dy_px = (np.arange(y0, y1, dtype=np.float32) - np.float32(eye.cy))[:, None]
-    # 逆向映射：沿垂直方向向外采样上下眼睑皮肤，形成自然闭合感。
-    state.map_y[y0:y1, x0:x1] += dy_px * weight * np.float32(1.55 * closure)
+    符号约定（逆向映射）：
+    - `zoom_delta > 0`: 轻柔推近放大（呼吸吸气/wink 靠近）；
+    - `tx_norm > 0`: 内容向右轻移（`map_x -= tx_px`）；
+    - `ty_norm > 0`: 内容向下轻移（`map_y -= ty_px`，如柔和点头）。
+    """
+    angle = 2.0 * math.pi * phase
+    sin1 = math.sin(angle)
+    cos1 = math.cos(angle)
+    sin2 = math.sin(2.0 * angle)
+    breath01 = 0.5 * (1.0 - cos1)
 
-
-def _apply_smile_lift(state: _RenderState, smile_amount: float) -> None:
-    """仅在检出正脸下部/面颊区域时施加清晰柔和的微笑嘴角上扬变形。"""
-    if smile_amount <= 1e-4 or state.face is None:
-        return
-
-    fx, fy, fw, fh = state.face.x, state.face.y, state.face.w, state.face.h
-    cx = fx + fw * 0.5
-    cy = fy + fh * 0.72
-    rx = fw * 0.42
-    ry = fh * 0.24
-
-    x0 = max(0, int(math.floor(cx - rx)))
-    x1 = min(state.width, int(math.ceil(cx + rx)))
-    y0 = max(0, int(math.floor(cy - ry)))
-    y1 = min(state.height, int(math.ceil(cy + ry)))
-    if x1 <= x0 or y1 <= y0:
-        return
-
-    dx = (np.arange(x0, x1, dtype=np.float32) - np.float32(cx)) / np.float32(max(1.0, rx))
-    dy = (np.arange(y0, y1, dtype=np.float32) - np.float32(cy)) / np.float32(max(1.0, ry))
-    gx, gy = np.meshgrid(dx, dy)
-    weight = np.clip(1.0 - (gx * gx + gy * gy), 0.0, 1.0)
-    weight *= weight
-    # 补偿 (1-r^2)^2 * gx^2 的 4/27 峰值衰减，恢复清晰自然的嘴角上扬曲线
-    corner_weight = np.clip(weight * (gx * gx) * np.float32(6.75), 0.0, 1.0)
-    corner_lift = np.float32(smile_amount * max(2.2, ry * 0.24))
-    state.map_y[y0:y1, x0:x1] += corner_weight * corner_lift
-    # 微幅横向舒展
-    state.map_x[y0:y1, x0:x1] -= weight * gx * np.float32(smile_amount * max(0.8, rx * 0.05))
+    if motion == MotionPreset.IDLE:
+        return (
+            0.0045 * sin1,
+            0.60 * sin2,
+            0.0022 * sin1,
+            0.0028 * math.sin(angle),
+            breath01,
+        )
+    if motion == MotionPreset.BLINK:
+        dip1 = _smooth_bump(phase, center=0.25, half_width=0.11)
+        dip2 = _smooth_bump(phase, center=0.68, half_width=0.11)
+        dip = max(dip1, dip2)
+        return (
+            0.0040 * sin1,
+            0.50 * sin1,
+            0.0014 * sin1,
+            0.0055 * dip,
+            breath01 * 0.85,
+        )
+    if motion == MotionPreset.SMILE:
+        lift = breath01
+        return (
+            0.0065 * lift,
+            0.95 * sin1,
+            0.0018 * sin1,
+            -0.0068 * lift,
+            lift,
+        )
+    if motion == MotionPreset.NOD:
+        n1 = _smooth_bump(phase, center=0.26, half_width=0.15)
+        n2 = _smooth_bump(phase, center=0.64, half_width=0.16)
+        nod_wave = 0.85 * n1 + 1.0 * n2
+        return (
+            0.0050 * nod_wave,
+            0.45 * sin2,
+            0.0010 * sin1,
+            0.0110 * nod_wave,
+            0.5 * nod_wave,
+        )
+    # MotionPreset.WINK
+    wink_pulse = _smooth_bump(phase, center=0.45, half_width=0.24)
+    return (
+        0.0068 * wink_pulse,
+        -1.80 * wink_pulse,
+        0.0040 * wink_pulse,
+        0.0020 * wink_pulse,
+        0.35 + 0.65 * wink_pulse,
+    )
 
 
 def _apply_atmosphere(state: _RenderState, angle: float, breath_glow: float) -> None:
-    """在 `state.frame_buf` 原地叠加柔和光影呼吸与闭合循环微光粒子。"""
-    # 1. 主体光影呼吸（峰值 +4.2% 提亮随吸气同步，角落轻呼应微暗）
+    """在 `state.frame_buf` 原地叠加柔和光影呼吸与避开脸区的闭合循环微光粒子。"""
     if state.atmo_glow_mask is not None and breath_glow > 1e-5:
-        np.multiply(
-            state.atmo_glow_mask,
-            np.float32(0.042 * breath_glow),
-            out=state.tmp_buf,
-        )
-        np.add(state.tmp_buf, np.float32(1.0), out=state.tmp_buf)
+        gain = np.float32(0.036 * breath_glow)
         for ch in range(3):
             channel = state.frame_buf[:, :, ch]
+            ch_gain = gain * state.atmo_tint[ch]
+            np.multiply(state.atmo_glow_mask, ch_gain, out=state.tmp_buf)
+            base_shift = state.atmo_tint[ch] * np.float32(0.015 * breath_glow) + np.float32(1.0)
+            np.add(state.tmp_buf, base_shift, out=state.tmp_buf)
             np.multiply(channel, state.tmp_buf, out=state.tmp_buf2)
             np.clip(state.tmp_buf2, 0.0, 255.0, out=state.tmp_buf2)
             np.copyto(channel, state.tmp_buf2, casting="unsafe")
 
-    # 2. 局部 ROI 高斯微光粒子 Screen 混合（零全图拷贝）
     h, w = state.height, state.width
     for p in state.particles:
         tw_sin = math.sin(p.tw_freq * angle + p.tw_phase)
@@ -1062,7 +699,7 @@ def _apply_atmosphere(state: _RenderState, angle: float, breath_glow: float) -> 
 
         px = p.x0 + p.amp_x * math.sin(p.freq_x * angle + p.phi_x)
         py = p.y0 + p.amp_y * math.cos(p.freq_y * angle + p.phi_y)
-        pad = p.radius * 2.6
+        pad = p.radius * 2.5
         x0 = max(0, int(math.floor(px - pad)))
         x1 = min(w, int(math.ceil(px + pad)))
         y0 = max(0, int(math.floor(py - pad)))
@@ -1078,79 +715,29 @@ def _apply_atmosphere(state: _RenderState, angle: float, breath_glow: float) -> 
 
         roi = state.frame_buf[y0:y1, x0:x1]
         dst = roi.astype(np.float32) * np.float32(1.0 / 255.0)
-        # Screen 混合：dst + alpha * (1 - dst) * color
         screened = dst + patch_alpha * (np.float32(1.0) - dst) * p.color_rgb[None, None, :]
         np.clip(screened * np.float32(255.0), 0.0, 255.0, out=screened)
         np.copyto(roi, screened, casting="unsafe")
 
 
-def _render_frame(state: _RenderState, frame_idx: int) -> bytes:
-    """复用预分配缓冲生成单帧 RGB24 字节串（在工作线程中执行）。"""
+def _compute_frame_maps(state: _RenderState, frame_idx: int) -> tuple[float, float]:
+    """填充 `state.map_x` 与 `state.map_y`，返回 `(angle, breath_glow)`。
+
+    数学保证：在 `face_core_mask > 0.5` 内，`rigid_weight == 1.0` 且
+    `chest_weight == hair_weight == 0.0`，因此映射严格等价于纯 2D 相似变换
+    （各向同性呼吸缩放 + 精确纯刚体旋转 + 纯刚体平移），绝无五官错切与撕裂。
+    """
     phase = (frame_idx % state.total_frames) / float(state.total_frames)
     angle = 2.0 * math.pi * phase
-    scale_ref = float(max(state.width, state.height))
     strength = state.motion_strength
 
-    sin1 = math.sin(angle)
-    cos1 = math.cos(angle)
-    sin2 = math.sin(2.0 * angle)
-    cos2 = math.cos(2.0 * angle)
-    motion = state.motion
+    zoom_delta, roll_deg, tx_norm, ty_norm, breath_glow = _sample_local_motion_params(
+        state.motion, phase
+    )
 
-    # 5 种预设参数配置（全部基于整数倍谐波 / 周期凸起，100% 首尾无缝循环）
-    breath_amp = 0.0135
-    breath_wave = sin1
-    zoom_amp = 0.014
-    roll_deg = 1.35
-    roll_wave = math.sin(angle - 0.35)
-    sway_amp = 0.0115
-    sway_offset = 0.55
-    parallax_x_amp = 0.0115
-    parallax_y_amp = 0.0055
-    nod_px_norm = 0.0
-    buoyancy_norm = 0.0
-
-    if motion == MotionPreset.BLINK:
-        blink_pulse = _smooth_bump(phase, center=0.45, half_width=0.13)
-        breath_amp = 0.0115
-        zoom_amp = 0.011
-        roll_deg = 1.05
-        sway_amp = 0.0095
-        parallax_x_amp = 0.0085
-        parallax_y_amp = 0.0045
-        nod_px_norm = 0.0075 * blink_pulse
-    elif motion == MotionPreset.SMILE:
-        breath_amp = 0.0155
-        breath_wave = 0.78 * sin1 + 0.28 * sin2
-        zoom_amp = 0.018
-        roll_deg = 1.75
-        sway_amp = 0.0125
-        parallax_x_amp = 0.0105
-        parallax_y_amp = 0.0065
-        buoyancy_norm = 0.0065 * (0.5 - 0.5 * cos2)
-    elif motion == MotionPreset.NOD:
-        breath_amp = 0.0115
-        zoom_amp = 0.012
-        roll_deg = 0.95
-        sway_amp = 0.0135
-        sway_offset = -0.50
-        parallax_x_amp = 0.0085
-        parallax_y_amp = 0.0075
-        # 两次优雅柔和的点头节拍（首尾处平滑归零）
-        nod_wave = 0.85 * _smooth_bump(phase, 0.28, 0.16) + 1.0 * _smooth_bump(phase, 0.66, 0.18)
-        nod_px_norm = 0.022 * nod_wave
-    elif motion == MotionPreset.WINK:
-        breath_amp = 0.0125
-        zoom_amp = 0.020
-        roll_deg = 2.25
-        roll_wave = 0.35 * sin1 + 0.85 * _smooth_bump(phase, center=0.48, half_width=0.22)
-        sway_amp = 0.0135
-        parallax_x_amp = 0.0135
-        parallax_y_amp = 0.0060
-
-    # 1. 安全 Overscan + 呼吸推拉缩放（彻底消除 BORDER_REFLECT_101 边缘镜像穿帮）
-    base_overscan = 1.0 + 0.026 * strength
-    zoom = base_overscan + zoom_amp * strength * (0.5 - 0.5 * cos1)
+    # 1. 安全 Overscan + 全图纯刚体等比微呼吸缩放（±0.4%~0.7% @ strength=1.0）
+    base_overscan = 1.0 + 0.018 * strength
+    zoom = max(0.95, base_overscan + zoom_delta * strength)
     inv_zoom = np.float32(1.0 / zoom)
     zx = np.float32(state.zoom_cx)
     zy = np.float32(state.zoom_cy)
@@ -1161,122 +748,68 @@ def _render_frame(state: _RenderState, frame_idx: int) -> bytes:
     np.multiply(state.map_y, inv_zoom, out=state.map_y)
     np.add(state.map_y, zy, out=state.map_y)
 
-    # 2. 各向同性像素空间头身微倾摆（二阶泰勒精确旋转，支持非正方形画幅零切变）
-    effective_roll_scale = min(1.55, strength)
-    roll_rad = math.radians(roll_deg * effective_roll_scale) * roll_wave
+    # 2. 全脸一致的精确纯刚体旋转（脸内 rigid_weight 恒为 1.0，零角速度错切）
+    roll_rad = math.radians(roll_deg * min(1.5, strength))
     if abs(roll_rad) > 1e-6:
         px = np.float32(state.pivot_x)
         py = np.float32(state.pivot_y)
         np.subtract(state.map_x, px, out=state.tmp_buf)  # dx
         np.subtract(state.map_y, py, out=state.tmp_buf2)  # dy
-        np.multiply(state.upper_tilt_mask, np.float32(roll_rad), out=state.tmp_buf3)  # a
-        # map_x = px + (1 - 0.5*a^2)*dx - a*dy
-        np.multiply(state.tmp_buf3, state.tmp_buf2, out=state.map_y)
-        np.subtract(state.map_x, state.map_y, out=state.map_x)
-        # map_y = py + (1 - 0.5*a^2)*dy + a*dx
-        np.multiply(state.tmp_buf3, state.tmp_buf, out=state.map_y)
-        np.add(state.tmp_buf2, state.map_y, out=state.map_y)
+        np.multiply(state.rigid_weight, np.float32(roll_rad), out=state.tmp_buf3)  # theta
+        cos_a = np.cos(state.tmp_buf3)
+        sin_a = np.sin(state.tmp_buf3)
+        # map_x = px + cos(theta)*dx - sin(theta)*dy
+        # map_y = py + sin(theta)*dx + cos(theta)*dy
+        np.multiply(cos_a, state.tmp_buf, out=state.map_x)
+        np.multiply(sin_a, state.tmp_buf2, out=state.tmp_buf3)
+        np.subtract(state.map_x, state.tmp_buf3, out=state.map_x)
+        np.add(state.map_x, px, out=state.map_x)
+
+        np.multiply(sin_a, state.tmp_buf, out=state.map_y)
+        np.multiply(cos_a, state.tmp_buf2, out=state.tmp_buf3)
+        np.add(state.map_y, state.tmp_buf3, out=state.map_y)
         np.add(state.map_y, py, out=state.map_y)
-        # 二阶修正 -0.5 * a^2
-        np.multiply(state.tmp_buf3, state.tmp_buf3, out=state.tmp_buf3)
-        np.multiply(state.tmp_buf3, np.float32(-0.5), out=state.tmp_buf3)
-        np.multiply(state.tmp_buf3, state.tmp_buf, out=state.tmp_buf)
+
+    # 3. 纯刚体悬浮微移 / 柔和点头平移（逆向映射取负号）
+    tx_px = np.float32(-tx_norm * strength * state.width)
+    ty_px = np.float32(-ty_norm * strength * state.height)
+    if abs(float(tx_px)) > 1e-6:
+        np.multiply(state.rigid_weight, tx_px, out=state.tmp_buf)
         np.add(state.map_x, state.tmp_buf, out=state.map_x)
-        np.multiply(state.tmp_buf3, state.tmp_buf2, out=state.tmp_buf2)
-        np.add(state.map_y, state.tmp_buf2, out=state.map_y)
-
-    # 3. 胸腹呼吸起伏（竖向起伏 + 围绕人物重心对称的柔和横向舒展）
-    breath_px = np.float32(breath_wave * breath_amp * strength * scale_ref)
-    np.multiply(state.breathing_mask, breath_px, out=state.tmp_buf)
-    np.add(state.map_y, state.tmp_buf, out=state.map_y)
-
-    np.multiply(
-        state.breathing_x_mask,
-        np.float32(-breath_wave * breath_amp * 0.42 * strength * scale_ref),
-        out=state.tmp_buf,
-    )
-    np.add(state.map_x, state.tmp_buf, out=state.map_x)
-
-    # 4. 双频行波发丝/衣摆飘拂（横向主波 + 0.26 比例正交纵向微弧）
-    sin_w1 = np.float32(math.sin(angle + sway_offset))
-    cos_w1 = np.float32(math.cos(angle + sway_offset))
-    sin_w2 = np.float32(math.sin(2.0 * angle + sway_offset))
-    cos_w2 = np.float32(math.cos(2.0 * angle + sway_offset))
-    sway_px = np.float32(sway_amp * strength * scale_ref)
-
-    # w1 = sin(phase1 + angle + offset)
-    np.multiply(state.sin_wp1, cos_w1, out=state.tmp_buf)
-    np.multiply(state.cos_wp1, sin_w1, out=state.tmp_buf3)
-    np.add(state.tmp_buf, state.tmp_buf3, out=state.tmp_buf)
-    np.multiply(state.tmp_buf, np.float32(0.76), out=state.tmp_buf)
-
-    # w2 = sin(phase2 + 2*angle + offset)
-    np.multiply(state.sin_wp2, cos_w2, out=state.tmp_buf2)
-    np.multiply(state.cos_wp2, sin_w2, out=state.tmp_buf3)
-    np.add(state.tmp_buf2, state.tmp_buf3, out=state.tmp_buf2)
-    np.multiply(state.tmp_buf2, np.float32(0.24), out=state.tmp_buf2)
-
-    np.add(state.tmp_buf, state.tmp_buf2, out=state.tmp_buf)
-    np.multiply(state.tmp_buf, state.hair_flow_mask, out=state.tmp_buf)
-    np.multiply(state.tmp_buf, sway_px, out=state.tmp_buf)
-    np.add(state.map_x, state.tmp_buf, out=state.map_x)
-
-    # 正交纵向微弧：cos(phase + angle)
-    np.multiply(state.cos_wp1, cos_w1, out=state.tmp_buf)
-    np.multiply(state.sin_wp1, sin_w1, out=state.tmp_buf3)
-    np.subtract(state.tmp_buf, state.tmp_buf3, out=state.tmp_buf)
-    np.multiply(state.tmp_buf, np.float32(0.76), out=state.tmp_buf)
-
-    np.multiply(state.cos_wp2, cos_w2, out=state.tmp_buf2)
-    np.multiply(state.sin_wp2, sin_w2, out=state.tmp_buf3)
-    np.subtract(state.tmp_buf2, state.tmp_buf3, out=state.tmp_buf2)
-    np.multiply(state.tmp_buf2, np.float32(0.24), out=state.tmp_buf2)
-
-    np.add(state.tmp_buf, state.tmp_buf2, out=state.tmp_buf)
-    np.multiply(state.tmp_buf, state.hair_flow_mask, out=state.tmp_buf)
-    np.multiply(state.tmp_buf, np.float32(sway_px * 0.26), out=state.tmp_buf)
-    np.add(state.map_y, state.tmp_buf, out=state.map_y)
-
-    # 5. 前后景反相 2.5D 视差（主体与背景反向微移）
-    px_shift = np.float32(sin1 * parallax_x_amp * strength * scale_ref)
-    py_shift = np.float32((cos1 - 1.0) * 0.5 * parallax_y_amp * strength * scale_ref)
-    np.multiply(state.parallax_mask, px_shift, out=state.tmp_buf)
-    np.add(state.map_x, state.tmp_buf, out=state.map_x)
-    np.multiply(state.parallax_mask, py_shift, out=state.tmp_buf)
-    np.add(state.map_y, state.tmp_buf, out=state.map_y)
-
-    # 6. 头部点头 / 眨眼轻颔首 / 微笑愉悦上浮脉动
-    # 逆向映射：map_y -= delta 表示图像内容向下点头，+= 表示向上浮起
-    head_dy_norm = buoyancy_norm - nod_px_norm
-    if abs(head_dy_norm) > 1e-6:
-        head_px = np.float32(head_dy_norm * strength * scale_ref)
-        np.multiply(state.head_mask, head_px, out=state.tmp_buf)
+    if abs(float(ty_px)) > 1e-6:
+        np.multiply(state.rigid_weight, ty_px, out=state.tmp_buf)
         np.add(state.map_y, state.tmp_buf, out=state.map_y)
 
-    # 7. 微笑局部上扬（仅在检出正脸时执行）
-    if motion == MotionPreset.SMILE:
-        smile_pulse = 0.5 * (1.0 - cos1)
-        _apply_smile_lift(state, smile_pulse)
+    # 4. 严格下巴以下的胸肩呼吸（<= 2.0 px @ 720p, strength=1.0；脸核内严格 0.0）
+    chest_amp_y = min(2.0, 0.00275 * state.height) * strength
+    chest_dy = np.float32(chest_amp_y * math.sin(angle))
+    np.multiply(state.chest_weight, chest_dy, out=state.tmp_buf)
+    np.add(state.map_y, state.tmp_buf, out=state.map_y)
 
-    # 8. 正脸护栏下的自然眨眼 / 眨单眼
-    if state.face is not None and state.face.eyes:
-        if motion == MotionPreset.IDLE:
-            closure = 0.78 * _smooth_bump(phase, center=0.55, half_width=0.11)
-            for eye in state.face.eyes:
-                _apply_eye_closure(state, eye, closure)
-        elif motion == MotionPreset.BLINK:
-            closure = _smooth_bump(phase, center=0.45, half_width=0.13)
-            for eye in state.face.eyes:
-                _apply_eye_closure(state, eye, closure)
-        elif motion == MotionPreset.WINK:
-            closure = _smooth_bump(phase, center=0.50, half_width=0.16)
-            target_eye = next(
-                (e for e in state.face.eyes if e.side == "right"),
-                state.face.eyes[0],
-            )
-            _apply_eye_closure(state, target_eye, closure)
+    # 5. 严格外围发梢/衣摆低频单波微摆（<= 2.5 px @ 720p, strength=1.0；脸核内严格 0.0）
+    hair_amp_x = min(2.5, 0.0034 * state.width) * strength
+    hair_amp_y = hair_amp_x * 0.25
+    lag_angle = angle - 0.50
+    cos_lag = np.float32(math.cos(lag_angle))
+    sin_lag = np.float32(math.sin(lag_angle))
+    # sin(wave_y + lag) = sin(wave_y)*cos(lag) + cos(wave_y)*sin(lag)
+    np.add(state.hair_wave_y, np.float32(lag_angle), out=state.tmp_buf)
+    np.sin(state.tmp_buf, out=state.tmp_buf)
+    np.multiply(state.tmp_buf, state.hair_weight, out=state.tmp_buf)
+    np.multiply(state.tmp_buf, np.float32(hair_amp_x), out=state.tmp_buf)
+    np.add(state.map_x, state.tmp_buf, out=state.map_x)
 
-    # 9. 越界钳位并执行双线性重映射至预分配缓冲
+    hair_dy_scalar = np.float32(hair_amp_y * float(cos_lag - sin_lag) * 0.5)
+    np.multiply(state.hair_weight, hair_dy_scalar, out=state.tmp_buf)
+    np.add(state.map_y, state.tmp_buf, out=state.map_y)
+
+    return angle, breath_glow
+
+
+def _render_frame(state: _RenderState, frame_idx: int) -> bytes:
+    """复用预分配缓冲生成单帧 RGB24 字节串（在工作线程中执行）。"""
+    angle, breath_glow = _compute_frame_maps(state, frame_idx)
+
     np.clip(state.map_x, 0.0, float(state.width - 1), out=state.map_x)
     np.clip(state.map_y, 0.0, float(state.height - 1), out=state.map_y)
     cv2.remap(
@@ -1288,16 +821,14 @@ def _render_frame(state: _RenderState, frame_idx: int) -> bytes:
         dst=state.frame_buf,
     )
 
-    # 10. 可选自适应氛围光效（光影呼吸 + 闭合循环微光粒子）
     if state.enable_atmosphere:
-        breath_glow = 0.5 * (1.0 - cos1)
         _apply_atmosphere(state, angle, breath_glow)
 
     return state.frame_buf.tobytes()
 
 
 class Local25DEngine:
-    """4C4G 纯本地 CPU 2.5D 降级渲染引擎。"""
+    """4C4G 纯本地 CPU 2.5D 降级渲染引擎（v3 严格刚体保脸版）。"""
 
     def __init__(
         self,

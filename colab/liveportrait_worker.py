@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import gc
 import inspect
 import logging
@@ -40,6 +41,7 @@ __all__ = [
     "ANIME_LIP_KP_INDICES",
     "ANIME_MOTION_CLI_PROFILES",
     "ANIME_TEMPLATE_VERSION",
+    "ANIME_WINK_EYE_KP_INDICES",
     "DEFAULT_DRIVE_ROOT",
     "DEFAULT_SUPPORTED_MOTIONS",
     "DEFAULT_WORKER_ID",
@@ -55,9 +57,13 @@ __all__ = [
     "MAX_POLL_TIMEOUT_SEC",
     "MAX_UPLOAD_BYTES",
     "NoFaceDetectedError",
+    "Safe25DPostProcessor",
+    "WORKER_CODE_VERSION",
     "WorkerConfig",
     "WorkerInferenceError",
+    "_euler_deg_to_rot",
     "apply_hybrid_25d_postprocess",
+    "build_face_protection_masks",
     "classify_inference_error",
     "default_cuda_cleanup",
     "default_gpu_probe",
@@ -65,9 +71,12 @@ __all__ = [
     "generate_anime_motion_templates",
     "main",
     "resolve_driving_template",
+    "sample_v3_motion_spec",
 ]
 
 logger = logging.getLogger("astrbot_live2d.colab_worker")
+
+WORKER_CODE_VERSION = "3.0.0"
 
 DEFAULT_WORKER_ID = "colab-pro-worker-01"
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive/astrbot_live2d"
@@ -76,21 +85,52 @@ DEFAULT_POLL_TIMEOUT_SEC = 20.0
 DEFAULT_IDLE_UNASSIGN_MINUTES = 20.0
 DEFAULT_SUPPORTED_MOTIONS: tuple[str, ...] = ("idle", "blink", "smile", "nod", "wink")
 
-# 二次元 .pkl 运动模板版本（v2：非对称快闭慢睁 + 眼神微动 + 挑眉 + 严格锁嘴）
-ANIME_TEMPLATE_VERSION = 2
+# 二次元 .pkl 运动模板版本（v3：官方转置欧拉角 + 零畸变微幅动作 + 严格锁唇/锁 kp17/kp19）
+ANIME_TEMPLATE_VERSION = 3
 
 # LivePortrait 官方关键点定义中嘴唇 6 个索引（非 smile 动作严格锁定为 0.0，杜绝乱动嘴）
 ANIME_LIP_KP_INDICES: tuple[int, ...] = (6, 12, 14, 17, 19, 20)
 
-# 二次元专项动作 CLI / 常驻引擎配置（统一 crop_scale=2.45）：
-# - `.pkl` 干净运动模板嘴唇严格归零（smile 仅温和嘴角上扬且 kp[19]==0），可用 `all`；
-# - 外源 `.mp4` 驱动视频按动作限制 `video_animation_region`，防止非微笑动作被带歪动嘴。
+# v3b 单眼 wink 允许激活的唯一关键点索引（杜绝牵动另一只眼或嘴唇）
+ANIME_WINK_EYE_KP_INDICES: tuple[int, ...] = (11, 13, 1)
+
+# 二次元专项动作 CLI / 降级配置（v3：crop_scale=2.3、det_thresh=0.30、driving_multiplier=0.70）
 ANIME_MOTION_CLI_PROFILES: dict[str, dict[str, Any]] = {
-    "wink": {"driving_multiplier": 1.0, "video_animation_region": "eyes", "crop_scale": 2.45},
-    "blink": {"driving_multiplier": 0.95, "video_animation_region": "eyes", "crop_scale": 2.45},
-    "nod": {"driving_multiplier": 0.95, "video_animation_region": "pose", "crop_scale": 2.45},
-    "idle": {"driving_multiplier": 0.95, "video_animation_region": "all", "crop_scale": 2.45},
-    "smile": {"driving_multiplier": 0.95, "video_animation_region": "exp", "crop_scale": 2.45},
+    "wink": {
+        "driving_multiplier": 0.70,
+        "video_animation_region": "eyes",
+        "crop_scale": 2.3,
+        "det_thresh": 0.30,
+        "flag_normalize_lip": False,
+    },
+    "blink": {
+        "driving_multiplier": 0.70,
+        "video_animation_region": "eyes",
+        "crop_scale": 2.3,
+        "det_thresh": 0.30,
+        "flag_normalize_lip": False,
+    },
+    "nod": {
+        "driving_multiplier": 0.70,
+        "video_animation_region": "pose",
+        "crop_scale": 2.3,
+        "det_thresh": 0.30,
+        "flag_normalize_lip": False,
+    },
+    "idle": {
+        "driving_multiplier": 0.70,
+        "video_animation_region": "all",
+        "crop_scale": 2.3,
+        "det_thresh": 0.30,
+        "flag_normalize_lip": False,
+    },
+    "smile": {
+        "driving_multiplier": 0.70,
+        "video_animation_region": "exp",
+        "crop_scale": 2.3,
+        "det_thresh": 0.30,
+        "flag_normalize_lip": False,
+    },
 }
 
 MAX_POLL_TIMEOUT_SEC = 25.0
@@ -392,41 +432,65 @@ class WorkerConfig:
 
 
 # ---------------------------------------------------------------------------
+# 二次元 Live2D v3b 运动曲线、官方欧拉角公式与 `.pkl` 模板生成器
 # ---------------------------------------------------------------------------
-# 二次元 Live2D 运动模板生成器（.pkl）与驱动模板匹配
-# ---------------------------------------------------------------------------
-def _asymmetric_pulse(
-    phase: float,
-    center: float,
-    rise_w: float,
-    hold_w: float,
-    fall_w: float,
+def _raised_cosine_pulse(
+    t: float,
+    t_start: float,
+    t_end: float,
+    *,
+    hold_frac: float = 0.0,
 ) -> float:
-    """C¹ 平滑非对称脉冲（快闭、停顿、慢睁），在区间外严格为 0.0。"""
-    start = center - rise_w
-    hold_end = center + hold_w
-    end = hold_end + fall_w
-    if phase <= start or phase >= end:
+    """C¹ 平滑对称梯形余弦脉冲，区间外严格为 0.0。"""
+    if t <= t_start or t >= t_end:
         return 0.0
-    if phase < center:
-        t = (phase - start) / max(rise_w, 1e-6)
-        return 0.5 * (1.0 - math.cos(math.pi * t))
-    if phase <= hold_end:
+    dur = max(t_end - t_start, 1e-6)
+    hold_dur = max(0.0, min(dur, dur * hold_frac))
+    edge = max(0.5 * (dur - hold_dur), 1e-6)
+    if t < t_start + edge:
+        return 0.5 * (1.0 - math.cos(math.pi * (t - t_start) / edge))
+    if t <= t_end - edge:
         return 1.0
-    t = (phase - hold_end) / max(fall_w, 1e-6)
-    return 0.5 * (1.0 + math.cos(math.pi * t))
+    return 0.5 * (1.0 + math.cos(math.pi * (t - (t_end - edge)) / edge))
 
 
-def _smooth_bump(u: float, center: float, half_width: float) -> float:
-    """C¹ 平滑局部凸起，区间外严格为 0，峰值处为 1.0。"""
-    d = abs(u - center) / half_width
-    if d >= 1.0:
+def _blink_envelope(
+    t: float,
+    t_start: float,
+    t_end: float,
+    *,
+    close_frac: float = 0.32,
+    hold_frac: float = 0.14,
+) -> float:
+    """C¹ 平滑非对称瞬眨包络（快闭、短停、略慢睁），区间外严格为 0.0。"""
+    if t <= t_start or t >= t_end:
         return 0.0
-    return 0.5 * (1.0 + math.cos(math.pi * d))
+    dur = max(t_end - t_start, 1e-6)
+    close_dur = max(dur * close_frac, 1e-6)
+    hold_dur = max(0.0, dur * hold_frac)
+    open_start = t_start + close_dur + hold_dur
+    open_dur = max(t_end - open_start, 1e-6)
+    if t < t_start + close_dur:
+        return 0.5 * (1.0 - math.cos(math.pi * (t - t_start) / close_dur))
+    if t <= open_start:
+        return 1.0
+    return 0.5 * (1.0 + math.cos(math.pi * (t - open_start) / open_dur))
 
 
-def _euler_deg_to_rot(np_mod: Any, pitch_deg: float, yaw_deg: float, roll_deg: float) -> Any:
-    """将欧拉角（度）转换为 LivePortrait 使用的 `(1, 3, 3)` float32 旋转矩阵。"""
+def _euler_deg_to_rot(
+    pitch_deg: float,
+    yaw_deg: float,
+    roll_deg: float,
+    np_mod: Any | None = None,
+) -> Any:
+    """严格对齐 LivePortrait 官方 `src/utils/camera.py:get_rotation_matrix`。
+
+    使用 `rot = rot_z @ rot_y @ rot_x` 并返回转置 `rot.T`（shape `(3, 3)` float32 正交矩阵），
+    确保 `x_c_s @ R_new` 与 LivePortrait 官方坐标系完全一致。
+    """
+    if np_mod is None:
+        import numpy as np_mod  # type: ignore[import-not-found,no-redef]
+
     rx = math.radians(pitch_deg)
     ry = math.radians(yaw_deg)
     rz = math.radians(roll_deg)
@@ -445,14 +509,114 @@ def _euler_deg_to_rot(np_mod: Any, pitch_deg: float, yaw_deg: float, roll_deg: f
         [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]],
         dtype=np_mod.float32,
     )
-    return (rot_x @ rot_y @ rot_z).reshape(1, 3, 3).astype(np_mod.float32)
+    return (rot_z @ rot_y @ rot_x).T.astype(np_mod.float32)
+
+
+def sample_v3_motion_spec(
+    motion: str,
+    t_sec: float,
+    duration_sec: float = 3.0,
+) -> dict[str, Any]:
+    """采样 T4 视觉验收通过的 v3b 5 套闭环动作瞬时控制参数（75 帧 25fps 3.0s）。"""
+    clean_motion = str(motion).strip().lower()
+    dur = max(float(duration_sec), 1e-6)
+    t = max(0.0, min(dur, float(t_sec)))
+    u = t / dur
+    omega = 2.0 * math.pi * u
+
+    pitch = 0.0
+    yaw = 0.0
+    roll = 0.0
+    eye_weight = 0.0
+    eye_scale = 0.0
+    eye_target = 0.06
+    wink_isolated = False
+    smile_weight = 0.0
+
+    if clean_motion == "idle":
+        yaw = 1.0 * math.sin(omega)
+        roll = 0.7 * math.sin(2.0 * omega)
+        pitch = 0.5 * math.sin(omega)
+        eye_weight = _blink_envelope(t, 1.26, 1.54)
+        eye_scale = 0.64
+        eye_target = 0.06
+    elif clean_motion == "blink":
+        yaw = 0.7 * math.sin(omega)
+        roll = 0.5 * math.sin(2.0 * omega)
+        pitch = 0.4 * math.sin(omega)
+        b1 = _blink_envelope(t, 0.65, 0.93)
+        b2 = _blink_envelope(t, 1.85, 2.13)
+        eye_weight = max(b1, b2)
+        eye_scale = 0.64
+        eye_target = 0.06
+    elif clean_motion == "wink":
+        # 短促灵动 wink（t=0.76~1.52s，峰值保持约 0.36s）
+        w = _blink_envelope(t, 0.76, 1.52, close_frac=0.21, hold_frac=0.474)
+        pose_w = _raised_cosine_pulse(t, 0.55, 1.75, hold_frac=0.30)
+        roll = -1.5 * pose_w
+        yaw = 1.0 * pose_w
+        pitch = 0.3 * pose_w
+        eye_weight = w
+        eye_scale = 0.60
+        eye_target = 0.06
+        wink_isolated = True
+    elif clean_motion == "smile":
+        # 平滑微笑包络（t=0.40~2.55s），闭口/微扬微笑 + 温和笑眼
+        s = _raised_cosine_pulse(t, 0.40, 2.55, hold_frac=0.48)
+        pitch = 0.9 * s
+        roll = 0.8 * s
+        yaw = 0.6 * math.sin(omega)
+        smile_weight = s
+        eye_weight = s
+        eye_scale = 0.32
+        eye_target = 0.22
+    elif clean_motion == "nod":
+        # 温和点头 pitch=+2.5°（t=0.55~1.65s）+ 轻柔 yaw/roll + 瞬眨（t=1.26~1.54s）
+        n = _raised_cosine_pulse(t, 0.55, 1.65, hold_frac=0.22)
+        pitch = 2.5 * n
+        yaw = 0.6 * math.sin(omega)
+        roll = 0.4 * math.sin(2.0 * omega)
+        eye_weight = _blink_envelope(t, 1.26, 1.54)
+        eye_scale = 0.64
+        eye_target = 0.06
+    else:
+        raise InferenceFailedError(f"Unsupported anime motion preset: {motion!r}.")
+
+    return {
+        "pitch": pitch,
+        "yaw": yaw,
+        "roll": roll,
+        "eye_weight": eye_weight,
+        "eye_scale": eye_scale,
+        "eye_target": eye_target,
+        "wink_isolated": wink_isolated,
+        "smile_weight": smile_weight,
+    }
+
+
+def _build_v3_smile_exp_delta(np_mod: Any, smile_weight: float) -> Any:
+    """构造 v3b 闭口微扬微笑关键点增量（严格锁零 `kp[19]` 与 `kp[17]`）。"""
+    delta = np_mod.zeros((1, 21, 3), dtype=np_mod.float32)
+    s = float(smile_weight)
+    if s > 0.0:
+        delta[0, 14, 1] = -0.007 * s
+        delta[0, 20, 1] = -0.010 * s
+    # 硬锁零防开口黑洞
+    delta[0, 17, :] = 0.0
+    delta[0, 19, :] = 0.0
+    return delta
 
 
 def _motion_region_for_template(motion: str, template_path: Path | None) -> tuple[str, float]:
     clean_motion = str(motion).strip().lower()
     profile = ANIME_MOTION_CLI_PROFILES.get(
         clean_motion,
-        {"driving_multiplier": 0.95, "video_animation_region": "all", "crop_scale": 2.45},
+        {
+            "driving_multiplier": 0.70,
+            "video_animation_region": "all",
+            "crop_scale": 2.3,
+            "det_thresh": 0.30,
+        },
     )
     multiplier = float(profile["driving_multiplier"])
     if template_path is not None and template_path.suffix.lower() == ".pkl":
@@ -465,141 +629,86 @@ def _motion_crop_scale(motion: str) -> float:
     profile = ANIME_MOTION_CLI_PROFILES.get(clean_motion)
     if profile is not None and "crop_scale" in profile:
         return float(profile["crop_scale"])
-    return 2.45
+    return 2.3
+
+
+def _motion_det_thresh(motion: str) -> float:
+    clean_motion = str(motion).strip().lower()
+    profile = ANIME_MOTION_CLI_PROFILES.get(clean_motion)
+    if profile is not None and "det_thresh" in profile:
+        return float(profile["det_thresh"])
+    return 0.30
 
 
 def _build_single_anime_template(np_mod: Any, motion: str) -> dict[str, Any]:
-    """构建单个兼容人类版 LivePortrait 管线的 v2 高表现力 `.pkl` 运动模板（75 帧 25 FPS）。"""
+    """构建单个兼容人类版 LivePortrait 管线的 v3 零畸变 `.pkl` 运动模板（75 帧 25 FPS）。"""
     n_frames = 75
     output_fps = 25
+    duration_sec = n_frames / float(output_fps)
 
-    def _raw_pose_and_exp(u: float) -> tuple[float, float, float, float, Any]:
+    def _raw_pose_and_exp(t_sec: float) -> tuple[float, float, float, Any]:
+        spec = sample_v3_motion_spec(motion, t_sec, duration_sec=duration_sec)
         exp = np_mod.zeros((1, 21, 3), dtype=np_mod.float32)
-        pitch = 0.0
-        yaw = 0.0
-        roll = 0.0
-        t_y = 0.0
 
+        w_eye = float(spec["eye_weight"]) * float(spec["eye_scale"])
         if motion == "wink":
-            # 俏皮单眼 wink：快闭(0.04) -> 停顿(0.125 ≈ 0.38s) -> 清脆睁眼(0.06)
-            w_left = 28.5 * _asymmetric_pulse(u, 0.34, 0.04, 0.125, 0.06)
-            exp[0, 11, 1] += w_left * 0.001
-            exp[0, 13, 1] += w_left * -0.0003
-            exp[0, 3, 1] += w_left * -0.00025
-            # 同步挑眉（kp1, kp2 峰值 8.5）
-            brow = 8.5 * _asymmetric_pulse(u, 0.34, 0.05, 0.125, 0.07)
-            exp[0, 1, 1] += brow * 0.0005
-            exp[0, 2, 1] += brow * 0.0005
-            # 另一只睁开右眼的俏皮眼神微移（仅水平 x 轴，垂直眨眼轴严格为 0）
-            gaze_p = _asymmetric_pulse(u, 0.34, 0.06, 0.125, 0.08)
-            exp[0, 15, 0] += 0.0016 * gaze_p
-            # 迷人同步歪头
-            tilt = _asymmetric_pulse(u, 0.32, 0.09, 0.14, 0.14)
-            roll = 4.8 * tilt
-            yaw = -4.2 * tilt
-            pitch = -2.2 * tilt
-            t_y = 0.005 * math.sin(2.0 * math.pi * u)
-        elif motion == "blink":
-            # 双次非对称自然眨眼（快闭慢睁）+ 轻微眼神流转 + 柔和呼吸头摆
-            w = 25.0 * _asymmetric_pulse(u, 0.28, 0.035, 0.02, 0.065) + 21.0 * _asymmetric_pulse(
-                u, 0.68, 0.035, 0.02, 0.065
-            )
-            exp[0, 11, 1] += w * 0.001
-            exp[0, 13, 1] += w * -0.0003
-            exp[0, 15, 1] += w * 0.001
-            exp[0, 16, 1] += w * -0.0003
-            # 轻微眼神流转
-            gaze_x = 0.0010 * math.sin(2.0 * math.pi * u)
-            exp[0, 11, 0] += gaze_x
-            exp[0, 15, 0] += gaze_x
-            pitch = 2.0 * math.sin(2.0 * math.pi * u)
-            roll = 1.8 * math.sin(2.0 * math.pi * u)
-            t_y = 0.005 * math.sin(2.0 * math.pi * u)
-        elif motion == "idle":
-            # 柔和 8 字立体呼吸轻晃 + 随头轻移眼神 + 呼吸眉动 + 非对称双眼眨眼
-            w = 25.0 * _asymmetric_pulse(u, 0.52, 0.04, 0.025, 0.07)
-            exp[0, 11, 1] += w * 0.001
-            exp[0, 13, 1] += w * -0.0003
-            exp[0, 15, 1] += w * 0.001
-            exp[0, 16, 1] += w * -0.0003
-            gaze_x = 0.0012 * math.sin(2.0 * math.pi * u)
-            exp[0, 11, 0] += gaze_x
-            exp[0, 15, 0] += gaze_x
-            brow_wave = 0.0018 * math.sin(2.0 * math.pi * u)
-            exp[0, 1, 1] += brow_wave
-            exp[0, 2, 1] += brow_wave
-            pitch = 2.8 * math.sin(2.0 * math.pi * u)
-            yaw = 4.8 * math.sin(2.0 * math.pi * u)
-            roll = 2.5 * math.sin(4.0 * math.pi * u)
-            t_y = 0.008 * math.sin(2.0 * math.pi * u)
-        elif motion == "nod":
-            # 清晰友好的柔和双点头 + 轻挑眉 + 一次非对称眨眼
-            n1 = _asymmetric_pulse(u, 0.24, 0.08, 0.04, 0.10)
-            n2 = _asymmetric_pulse(u, 0.60, 0.08, 0.035, 0.10)
-            pitch = 8.5 * n1 + 6.0 * n2
-            roll = 1.5 * math.sin(2.0 * math.pi * u)
-            t_y = -0.007 * (n1 + 0.7 * n2)
-            brow = 5.0 * (n1 + 0.7 * n2)
-            exp[0, 1, 1] += brow * 0.0005
-            exp[0, 2, 1] += brow * 0.0005
-            w = 20.0 * _asymmetric_pulse(u, 0.48, 0.035, 0.02, 0.065)
-            exp[0, 11, 1] += w * 0.001
-            exp[0, 13, 1] += w * -0.0003
-            exp[0, 15, 1] += w * 0.001
-            exp[0, 16, 1] += w * -0.0003
+            # 仅激活 [11, 13, 1]，杜绝右眼/嘴唇联动与眼眶横拉
+            exp[0, 11, 1] = 0.022 * w_eye
+            exp[0, 13, 1] = -0.005 * w_eye
+            exp[0, 1, 1] = 0.0022 * w_eye
         elif motion == "smile":
-            # 温柔明媚二次元微笑（峰值 0.65，保持 kp[19] 全 3 轴严格为 0.0 绝不张嘴说话）
-            s = 0.65 * _asymmetric_pulse(u, 0.26, 0.12, 0.30, 0.18)
-            exp[0, 20, 1] += s * -0.001
-            exp[0, 14, 1] += s * -0.002
-            exp[0, 17, 1] += s * 0.0065
-            exp[0, 17, 2] += s * 0.003
-            exp[0, 13, 1] += s * -0.00275
-            exp[0, 16, 1] += s * -0.00275
-            exp[0, 3, 1] += s * -0.0035
-            exp[0, 7, 1] += s * -0.0035
-            # 轻挑眉（峰值 6.0）+ 开心眨眼 + 温暖歪头
-            brow = 6.0 * _asymmetric_pulse(u, 0.26, 0.10, 0.28, 0.16)
-            exp[0, 1, 1] += brow * 0.0005
-            exp[0, 2, 1] += brow * 0.0005
-            w = 18.0 * _asymmetric_pulse(u, 0.46, 0.035, 0.025, 0.065)
-            exp[0, 11, 1] += w * 0.001
-            exp[0, 13, 1] += w * -0.0003
-            exp[0, 15, 1] += w * 0.001
-            exp[0, 16, 1] += w * -0.0003
-            tilt = _asymmetric_pulse(u, 0.24, 0.12, 0.30, 0.18)
-            roll = 3.5 * tilt
-            pitch = -2.5 * tilt
-            yaw = 2.5 * tilt
-            t_y = 0.004 * math.sin(2.0 * math.pi * u)
+            # 闭口微扬微笑：仅 kp[14].y=-0.007、kp[20].y=-0.010，严格锁零 kp[19]/kp[17]
+            exp += _build_v3_smile_exp_delta(np_mod, float(spec["smile_weight"]))
+            # 温和笑眼（无 gaze_x 横拉、无 kp[3]/kp[7]/kp[17]）
+            squint = float(spec["eye_weight"]) * float(spec["eye_scale"])
+            exp[0, 11, 1] = 0.010 * squint
+            exp[0, 13, 1] = -0.003 * squint
+            exp[0, 15, 1] = 0.010 * squint
+            exp[0, 16, 1] = -0.003 * squint
         else:
-            raise InferenceFailedError(f"Unsupported anime motion template: {motion!r}.")
+            # idle / blink / nod：纯净双眼瞬眨（无 gaze_x、无 kp[3]/kp[7]/kp[17]）
+            exp[0, 11, 1] = 0.022 * w_eye
+            exp[0, 13, 1] = -0.005 * w_eye
+            exp[0, 15, 1] = 0.022 * w_eye
+            exp[0, 16, 1] = -0.005 * w_eye
+
+        # 严格安全护栏：清除 kp[3]/kp[7] 与水平眼眶横拉
+        exp[0, 3, :] = 0.0
+        exp[0, 7, :] = 0.0
+        exp[0, 11, 0] = 0.0
+        exp[0, 15, 0] = 0.0
 
         if motion != "smile":
             for lip_idx in ANIME_LIP_KP_INDICES:
                 exp[0, lip_idx, :] = 0.0
         else:
+            exp[0, 17, :] = 0.0
             exp[0, 19, :] = 0.0
 
-        return pitch, yaw, roll, t_y, exp
+        return float(spec["pitch"]), float(spec["yaw"]), float(spec["roll"]), exp
 
-    pitch0, yaw0, roll0, ty0, exp0 = _raw_pose_and_exp(0.0)
+    pitch0, yaw0, roll0, exp0 = _raw_pose_and_exp(0.0)
     motion_list: list[dict[str, Any]] = []
     c_eyes_lst: list[Any] = []
     c_lip_lst: list[Any] = []
 
     for frame_idx in range(n_frames):
-        u = frame_idx / n_frames
-        pitch, yaw, roll, t_y, exp = _raw_pose_and_exp(u)
+        t_sec = frame_idx / float(output_fps)
+        pitch, yaw, roll, exp = _raw_pose_and_exp(t_sec)
         rel_exp = (exp - exp0).astype(np_mod.float32)
+        rel_exp[0, 3, :] = 0.0
+        rel_exp[0, 7, :] = 0.0
         if motion != "smile":
             for lip_idx in ANIME_LIP_KP_INDICES:
                 rel_exp[0, lip_idx, :] = 0.0
         else:
+            rel_exp[0, 17, :] = 0.0
             rel_exp[0, 19, :] = 0.0
 
-        rot = _euler_deg_to_rot(np_mod, pitch - pitch0, yaw - yaw0, roll - roll0)
-        trans = np_mod.array([[0.0, t_y - ty0, 0.0]], dtype=np_mod.float32)
+        rot = _euler_deg_to_rot(
+            pitch - pitch0, yaw - yaw0, roll - roll0, np_mod=np_mod
+        ).reshape(1, 3, 3)
+        trans = np_mod.zeros((1, 3), dtype=np_mod.float32)
         scale = np_mod.array([[1.0]], dtype=np_mod.float32)
         motion_list.append(
             {
@@ -725,161 +834,330 @@ def default_unassign() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0 + P2：GPU + 2.5D 混合全身后处理管线（免检测器、面部保护 + 防糊锐化）
+# v3 203 点精确人脸硬保护 Safe 2.5D 后处理管线（零脸部畸变硬保证）
 # ---------------------------------------------------------------------------
-def _compute_hybrid_masks(
-    sample_frames_bgr: Sequence[Any],
-    first_frame_bgr: Any,
+def _extract_valid_landmarks_2d(
+    landmarks_ori: Any | None,
+    width: int,
+    height: int,
     np_mod: Any,
-    cv2_mod: Any,
-) -> tuple[Any, Any, Any, float, float]:
-    """根据相对第 0 帧的时域运动能量自动构建面部保护掩码、身体掩码与高光星芒掩码。"""
-    h, w = first_frame_bgr.shape[:2]
-    first_f32 = first_frame_bgr.astype(np_mod.float32)
+) -> Any | None:
+    """校验并规整原图坐标系 2D 关键点 `(N, 2)`，异常或越界时返回 `None`。"""
+    if landmarks_ori is None:
+        return None
+    try:
+        pts = np_mod.asarray(landmarks_ori, dtype=np_mod.float32)
+    except Exception:
+        return None
+    if pts.ndim == 3 and pts.shape[0] == 1:
+        pts = pts[0]
+    if pts.ndim != 2 or pts.shape[0] < 5 or pts.shape[1] < 2:
+        return None
+    pts_2d = pts[:, :2]
+    finite_mask = np_mod.all(np_mod.isfinite(pts_2d), axis=1)
+    pts_2d = pts_2d[finite_mask]
+    if pts_2d.shape[0] < 5:
+        return None
 
-    if len(sample_frames_bgr) >= 2:
-        acc = np_mod.zeros((h, w), dtype=np_mod.float32)
-        for frame in sample_frames_bgr:
-            diff = np_mod.abs(frame.astype(np_mod.float32) - first_f32)
-            acc += np_mod.mean(diff, axis=2)
-        energy = acc / float(len(sample_frames_bgr))
-    else:
-        energy = np_mod.zeros((h, w), dtype=np_mod.float32)
-
-    ksize = max(15, int(min(h, w) * 0.14) | 1)
-    energy_blur = cv2_mod.GaussianBlur(energy, (ksize, ksize), 0)
-    max_val = float(np_mod.max(energy_blur))
-
-    if max_val > 1.5:
-        face_mask = np_mod.clip(energy_blur / (max_val * 0.65), 0.0, 1.0).astype(np_mod.float32)
-        total_w = float(np_mod.sum(face_mask))
-        if total_w > 1e-4:
-            ys = np_mod.linspace(0.0, 1.0, h, dtype=np_mod.float32).reshape(h, 1)
-            xs = np_mod.linspace(0.0, 1.0, w, dtype=np_mod.float32).reshape(1, w)
-            face_cx = float(np_mod.sum(face_mask * xs) / total_w)
-            face_cy = float(np_mod.sum(face_mask * ys) / total_w)
-        else:
-            face_cx, face_cy = 0.5, 0.40
-    else:
-        face_mask = np_mod.zeros((h, w), dtype=np_mod.float32)
-        face_cx, face_cy = 0.5, 0.40
-
-    body_mask = np_mod.clip(1.0 - face_mask * 1.15, 0.0, 1.0).astype(np_mod.float32)
-
-    # 基于第 0 帧高光像素（luma > 215）且严格限定在 body_mask 区域构造柔和星光微闪掩码
-    luma = (
-        0.114 * first_f32[:, :, 0]
-        + 0.587 * first_f32[:, :, 1]
-        + 0.299 * first_f32[:, :, 2]
+    # 护栏：防止误乘 M_c2o 等导致关键点整体飞出画幅
+    in_bounds = (
+        (pts_2d[:, 0] >= -0.15 * width)
+        & (pts_2d[:, 0] <= 1.15 * width)
+        & (pts_2d[:, 1] >= -0.15 * height)
+        & (pts_2d[:, 1] <= 1.15 * height)
     )
-    sparkle_raw = np_mod.clip((luma - 215.0) / 40.0, 0.0, 1.0) * body_mask
-    sparkle_mask = cv2_mod.GaussianBlur(sparkle_raw.astype(np_mod.float32), (9, 9), 0)
-    return face_mask, body_mask, sparkle_mask, face_cx, face_cy
+    if float(np_mod.mean(in_bounds)) < 0.75:
+        logger.warning(
+            "Discarding out-of-bounds landmarks_ori (in_bounds=%.2f) for Safe25DPostProcessor.",
+            float(np_mod.mean(in_bounds)),
+        )
+        return None
+    return pts_2d
 
 
-class _HybridPostProcessor:
-    """复用 `float32` 网格与映射缓冲区的单视频逐帧 2.5D 融合处理器。"""
+def build_face_protection_masks(
+    width: int,
+    height: int,
+    landmarks_ori: Any | None,
+    *,
+    np_mod: Any | None = None,
+    cv2_mod: Any | None = None,
+    ellipse_expand: float = 1.36,
+) -> tuple[Any, Any, float, float, bool]:
+    """基于原图坐标系 203 点关键点构建硬保护人脸掩码与安全非刚体掩码。
+
+    返回 `(core_protect_mask, nonrigid_mask, chin_y, face_h, has_landmarks)`：
+    - 当 `landmarks_ori` 有效时：`core_protect_mask` 覆盖凸包 + 外扩拟合椭圆（额头、刘海、
+      双耳、双颊、下颌、下巴）并适度膨胀；强制 `nonrigid_mask[core_protect_mask > 0.5] == 0.0`。
+    - 当 `landmarks_ori` 为 `None` 或无效时：绝不使用帧差猜测掩码，返回全保护
+      (`nonrigid_mask == 0.0`)，由 `Safe25DPostProcessor` 仅执行纯刚体微呼吸缩放。
+    """
+    if np_mod is None:
+        import numpy as np_mod  # type: ignore[import-not-found,no-redef]
+    if cv2_mod is None:
+        import cv2 as cv2_mod  # type: ignore[import-not-found,no-redef]
+
+    pts = _extract_valid_landmarks_2d(landmarks_ori, width, height, np_mod)
+    if pts is None:
+        core_all = np_mod.ones((height, width), dtype=np_mod.float32)
+        nonrigid_none = np_mod.zeros((height, width), dtype=np_mod.float32)
+        return core_all, nonrigid_none, float(height), float(height), False
+
+    pts_clipped = np_mod.empty_like(pts, dtype=np_mod.float32)
+    pts_clipped[:, 0] = np_mod.clip(pts[:, 0], 0.0, float(max(width - 1, 1)))
+    pts_clipped[:, 1] = np_mod.clip(pts[:, 1], 0.0, float(max(height - 1, 1)))
+
+    min_y = float(np_mod.min(pts_clipped[:, 1]))
+    chin_y = float(np_mod.max(pts_clipped[:, 1]))
+    face_h = max(1.0, chin_y - min_y)
+    min_x = float(np_mod.min(pts_clipped[:, 0]))
+    max_x = float(np_mod.max(pts_clipped[:, 0]))
+    face_w = max(1.0, max_x - min_x)
+    face_ref = max(face_w, face_h)
+
+    core_u8 = np_mod.zeros((height, width), dtype=np_mod.uint8)
+    hull = cv2_mod.convexHull(pts_clipped.astype(np_mod.float32))
+    cv2_mod.fillConvexPoly(core_u8, np_mod.round(hull).astype(np_mod.int32), 255)
+
+    expand = max(1.32, min(1.38, float(ellipse_expand)))
+    if len(hull) >= 5:
+        try:
+            (ecx, ecy), (ma, mi), angle = cv2_mod.fitEllipse(hull.astype(np_mod.float32))
+            axes = (
+                max(1, int(round(ma * 0.5 * expand))),
+                max(1, int(round(mi * 0.5 * expand))),
+            )
+            center = (int(round(ecx)), int(round(ecy)))
+            cv2_mod.ellipse(core_u8, center, axes, float(angle), 0.0, 360.0, 255, -1)
+        except Exception:
+            cx = 0.5 * (min_x + max_x)
+            cy = 0.5 * (min_y + chin_y)
+            axes = (
+                max(1, int(round(face_w * 0.5 * expand))),
+                max(1, int(round(face_h * 0.5 * expand))),
+            )
+            cv2_mod.ellipse(
+                core_u8, (int(round(cx)), int(round(cy))), axes, 0.0, 0.0, 360.0, 255, -1
+            )
+    else:
+        cx = 0.5 * (min_x + max_x)
+        cy = 0.5 * (min_y + chin_y)
+        axes = (
+            max(1, int(round(face_w * 0.5 * expand))),
+            max(1, int(round(face_h * 0.5 * expand))),
+        )
+        cv2_mod.ellipse(core_u8, (int(round(cx)), int(round(cy))), axes, 0.0, 0.0, 360.0, 255, -1)
+
+    # 适度膨胀确保额头/刘海/双耳/下颌边缘完整进入硬保护区
+    dilate_k = max(5, int(round(face_ref * 0.08)) | 1)
+    kernel = cv2_mod.getStructuringElement(cv2_mod.MORPH_ELLIPSE, (dilate_k, dilate_k))
+    core_u8 = cv2_mod.dilate(core_u8, kernel, iterations=1)
+
+    core_protect_mask = (core_u8 > 127).astype(np_mod.float32)
+
+    # 向外宽幅高斯羽化，同时确保 core_protect_mask 内值 >= 1.0
+    feather_k = max(15, int(round(min(width, height) * 0.16)) | 1)
+    feathered = cv2_mod.GaussianBlur(core_protect_mask, (feather_k, feather_k), 0)
+    feathered = np_mod.maximum(feathered, core_protect_mask)
+
+    nonrigid_mask = np_mod.clip(1.0 - feathered, 0.0, 1.0).astype(np_mod.float32)
+    # 硬不变量：人脸核心保护区内非刚体位移严格为 0.0
+    nonrigid_mask[core_protect_mask > 0.5] = 0.0
+    return core_protect_mask, nonrigid_mask, chin_y, face_h, True
+
+
+class Safe25DPostProcessor:
+    """零脸部畸变安全 2.5D 后处理器（203 点精确人脸硬保护 + 纯刚体微呼吸缩放）。
+
+    设计红线：
+    - 彻底废弃帧差能量 `face_mask`、亮度伪闪光 `sparkle` 与局部 `unsharp` 锐化；
+    - 提供 `landmarks_ori` 时：仅在 `nonrigid_mask > 0` 处施加低频发梢微摆与
+      下巴以下胸肩呼吸，`core_protect_mask > 0.5` 内非刚体位移严格为 `0.0`；
+    - 未提供 `landmarks_ori` 时：绝不猜测人脸掩码，仅施加绕 `(0.5*W, 0.85*H)` 的
+      全图纯刚体 `±0.35%` 等比微呼吸缩放。
+    """
 
     def __init__(
         self,
         *,
-        height: int,
         width: int,
-        face_mask: Any,
-        body_mask: Any,
-        sparkle_mask: Any,
-        face_cx: float,
-        face_cy: float,
-        np_mod: Any,
-        cv2_mod: Any,
-        enable_face_clarity: bool = True,
+        height: int,
+        landmarks_ori: Any | None = None,
+        np_mod: Any | None = None,
+        cv2_mod: Any | None = None,
         strength: float = 1.0,
     ) -> None:
+        if np_mod is None:
+            import numpy as np_mod  # type: ignore[import-not-found,no-redef]
+        if cv2_mod is None:
+            import cv2 as cv2_mod  # type: ignore[import-not-found,no-redef]
+
         self._np = np_mod
         self._cv2 = cv2_mod
-        self._h = height
-        self._w = width
-        self._face_mask = face_mask
-        self._face_mask_3 = face_mask[:, :, None]
-        self._body_mask = body_mask
-        self._sparkle_mask_3 = sparkle_mask[:, :, None]
-        self._enable_face_clarity = enable_face_clarity
-        self._strength = max(0.0, min(2.0, float(strength)))
+        self._w = int(width)
+        self._h = int(height)
+        self._strength = max(0.0, min(1.5, float(strength)))
 
-        ys, xs = np_mod.mgrid[0:height, 0:width].astype(np_mod.float32)
+        (
+            core_protect_mask,
+            nonrigid_mask,
+            chin_y,
+            face_h,
+            has_landmarks,
+        ) = build_face_protection_masks(
+            self._w,
+            self._h,
+            landmarks_ori,
+            np_mod=np_mod,
+            cv2_mod=cv2_mod,
+        )
+        self.core_protect_mask = core_protect_mask
+        self.nonrigid_mask = nonrigid_mask
+        self.chin_y = chin_y
+        self.face_h = face_h
+        self.has_landmarks = has_landmarks
+
+        ys, xs = np_mod.mgrid[0:self._h, 0:self._w].astype(np_mod.float32)
         self._base_x = xs
         self._base_y = ys
-        yn = ys / max(float(height - 1), 1.0)
-        xn = xs / max(float(width - 1), 1.0)
-        self._xn = xn
+        yn = ys / max(float(self._h - 1), 1.0)
         self._yn = yn
 
-        # 胸腹与双肩呼吸权重（聚焦 face_cy - 0.1*H 以下区域）
-        torso_start = max(0.0, face_cy - 0.10)
-        torso_ramp = np_mod.clip((yn - torso_start) / max(1.0 - torso_start, 0.2), 0.0, 1.0)
-        self._torso_weight = (torso_ramp * body_mask).astype(np_mod.float32)
+        # 纯刚体呼吸锚点 (0.5*W, 0.85*H)
+        self._anchor_x = float(self._w) * 0.5
+        self._anchor_y = float(self._h) * 0.85
 
-        # 两侧长发与衣摆滞后波浪权重
-        side_dist = np_mod.clip(np_mod.abs(xn - face_cx) / 0.35, 0.0, 1.0)
-        lower_ramp = np_mod.clip((yn - max(0.0, face_cy - 0.20)) / 0.80, 0.0, 1.0)
-        self._hair_weight = (
-            (0.35 + 0.65 * side_dist) * lower_ramp * body_mask
+        if has_landmarks:
+            # 胸肩呼吸仅在 y > chin_y + 0.14 * face_h 处平滑启动
+            chest_start = chin_y + 0.14 * face_h
+            chest_ramp = np_mod.clip(
+                (ys - np_mod.float32(chest_start)) / np_mod.float32(max(0.22 * self._h, 1.0)),
+                0.0,
+                1.0,
+            ).astype(np_mod.float32)
+            chest_ramp = chest_ramp * chest_ramp * (
+                np_mod.float32(3.0) - np_mod.float32(2.0) * chest_ramp
+            )
+            self._chest_weight = (chest_ramp * nonrigid_mask).astype(np_mod.float32)
+            self._chest_weight[core_protect_mask > 0.5] = 0.0
+            self._hair_weight = nonrigid_mask.astype(np_mod.float32)
+        else:
+            self._chest_weight = np_mod.zeros((self._h, self._w), dtype=np_mod.float32)
+            self._hair_weight = np_mod.zeros((self._h, self._w), dtype=np_mod.float32)
+
+        self._wave_y = (yn * math.pi * 1.4).astype(np_mod.float32)
+        self._map_x = np_mod.empty((self._h, self._w), dtype=np_mod.float32)
+        self._map_y = np_mod.empty((self._h, self._w), dtype=np_mod.float32)
+
+    def compute_nonrigid_displacement(self, phase: float) -> tuple[Any, Any]:
+        """计算单帧非刚体位移 `(dx, dy)`；`core_protect_mask > 0.5` 内严格为零。"""
+        np_mod = self._np
+        if not self.has_landmarks:
+            zero = np_mod.zeros((self._h, self._w), dtype=np_mod.float32)
+            return zero, zero.copy()
+
+        s = self._strength
+        breath_val = math.sin(phase)
+
+        # 胸肩呼吸：±0.0041 * H（上限 2.5 px）
+        chest_amp_y = min(2.5, float(self._h) * 0.0041) * s
+        chest_dy = np_mod.float32(chest_amp_y * breath_val) * self._chest_weight
+
+        # 外围发梢低频单波微摆：±0.0023 * W（上限 2.2 px）横向 + 0.3x 纵向
+        hair_amp_x = min(2.2, float(self._w) * 0.0023) * s
+        hair_amp_y = hair_amp_x * 0.3
+        lag_phase = phase - 0.55
+        hair_wave = np_mod.sin(self._wave_y + np_mod.float32(lag_phase))
+        hair_dx = (np_mod.float32(hair_amp_x) * hair_wave * self._hair_weight).astype(
+            np_mod.float32
+        )
+        hair_dy = (
+            np_mod.float32(hair_amp_y * math.cos(lag_phase)) * self._hair_weight
         ).astype(np_mod.float32)
 
-        self._map_x = np_mod.empty((height, width), dtype=np_mod.float32)
-        self._map_y = np_mod.empty((height, width), dtype=np_mod.float32)
-        self._wave_y = (yn * math.pi * 2.2).astype(np_mod.float32)
-        self._cx_px = float(width) * 0.5
-        self._cy_px = float(height) * 0.5
+        dx = hair_dx
+        dy = (chest_dy + hair_dy).astype(np_mod.float32)
+        # 硬不变量双保险
+        dx[self.core_protect_mask > 0.5] = 0.0
+        dy[self.core_protect_mask > 0.5] = 0.0
+        return dx, dy
 
     def process_frame(self, frame_bgr: Any, phase: float) -> Any:
         np_mod = self._np
         cv2_mod = self._cv2
         s = self._strength
 
-        # 1. 全画幅极轻柔 2.5D 呼吸微浮（±0.45%），受 body_mask 保护不拉扯五官
-        breath_val = math.sin(phase)
-        scale_delta = 0.0045 * s * breath_val
-        inv_scale = 1.0 / max(1.0 + scale_delta, 0.90)
-        scale_dx = (self._base_x - self._cx_px) * (inv_scale - 1.0) * self._body_mask
-        scale_dy = (self._base_y - self._cy_px) * (inv_scale - 1.0) * self._body_mask
+        # 1. 全图纯刚体等比微呼吸缩放（±0.35%），锚点 (0.5*W, 0.85*H)
+        scale = 1.0 + 0.0035 * s * math.sin(phase)
+        inv_scale = np_mod.float32(1.0 / max(scale, 0.90))
+        ax = np_mod.float32(self._anchor_x)
+        ay = np_mod.float32(self._anchor_y)
+        np_mod.subtract(self._base_x, ax, out=self._map_x)
+        np_mod.multiply(self._map_x, inv_scale, out=self._map_x)
+        np_mod.add(self._map_x, ax, out=self._map_x)
+        np_mod.subtract(self._base_y, ay, out=self._map_y)
+        np_mod.multiply(self._map_y, inv_scale, out=self._map_y)
+        np_mod.add(self._map_y, ay, out=self._map_y)
 
-        # 2. 胸腹与双肩呼吸起伏
-        breath_amp_y = float(self._h) * 0.0065 * s
-        torso_dy = breath_amp_y * breath_val * self._torso_weight
+        # 2. 仅在脸部硬保护区外叠加胸肩呼吸与发梢微摆
+        if self.has_landmarks:
+            nonrigid_dx, nonrigid_dy = self.compute_nonrigid_displacement(phase)
+            np_mod.add(self._map_x, nonrigid_dx, out=self._map_x)
+            np_mod.add(self._map_y, nonrigid_dy, out=self._map_y)
 
-        # 3. 长发与衣摆滞后二次柔顺波浪摇曳（相位滞后 -0.65）
-        lag_phase = phase - 0.65
-        hair_amp_x = float(self._w) * 0.0055 * s
-        hair_amp_y = float(self._h) * 0.0022 * s
-        hair_wave = np_mod.sin(self._wave_y + lag_phase)
-        hair_dx = hair_amp_x * hair_wave * self._hair_weight
-        hair_dy = hair_amp_y * math.cos(lag_phase) * self._hair_weight
-
-        np_mod.add(self._base_x, scale_dx + hair_dx, out=self._map_x)
-        np_mod.add(self._base_y, scale_dy + torso_dy + hair_dy, out=self._map_y)
-
-        warped = cv2_mod.remap(
+        return cv2_mod.remap(
             frame_bgr,
             self._map_x,
             self._map_y,
             interpolation=cv2_mod.INTER_LINEAR,
             borderMode=cv2_mod.BORDER_REFLECT_101,
         )
-        out_f32 = warped.astype(np_mod.float32)
 
-        # 4. 原生高光星芒柔和呼吸微闪（仅在 body_mask 区域）
-        sparkle_gain = 10.0 * s * (0.5 + 0.5 * math.sin(phase * 2.0 + 0.4))
-        if sparkle_gain > 0.01:
-            out_f32 += self._sparkle_mask_3 * sparkle_gain
 
-        # 5. P2 面部选择性防糊锐化（限幅 [-18, 18] 无光晕 Unsharp Mask）
-        if self._enable_face_clarity:
-            blur = cv2_mod.GaussianBlur(out_f32, (0, 0), sigmaX=1.15, sigmaY=1.15)
-            detail = np_mod.clip((out_f32 - blur) * 0.38, -18.0, 18.0)
-            out_f32 += detail * self._face_mask_3
-
-        return np_mod.clip(out_f32, 0.0, 255.0).astype(np_mod.uint8)
+def _build_h264_ffmpeg_cmd(
+    ffmpeg_bin: str,
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    output_path: Path,
+) -> list[str]:
+    """构建安全偶数维度 H.264 `yuv420p` ffmpeg 流式编码命令。"""
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        f"{fps:.3f}",
+        "-i",
+        "-",
+    ]
+    if width % 2 != 0 or height % 2 != 0:
+        cmd.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
+    cmd.extend(
+        [
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "18",
+            "-preset",
+            "veryfast",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+    )
+    return cmd
 
 
 def _apply_hybrid_25d_postprocess_sync(
@@ -887,7 +1165,7 @@ def _apply_hybrid_25d_postprocess_sync(
     output_mp4: Path,
     *,
     motion: str,
-    enable_face_clarity: bool,
+    landmarks_ori: Any | None,
     strength: float,
     ffmpeg_bin: str,
 ) -> Path:
@@ -896,7 +1174,7 @@ def _apply_hybrid_25d_postprocess_sync(
     import cv2  # type: ignore[import-not-found]
     import numpy as np  # type: ignore[import-not-found]
 
-    del motion  # 预留按动作精细调参扩展位
+    del motion
     cap = cv2.VideoCapture(str(input_mp4))
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open input MP4: {input_mp4}")
@@ -915,78 +1193,40 @@ def _apply_hybrid_25d_postprocess_sync(
         if height <= 0 or width <= 0:
             height, width = first_frame.shape[:2]
 
-        # 快速采样约 12 帧构建时域运动能量掩码
-        sample_frames: list[Any] = [first_frame]
-        if total_frames_hint > 2:
-            sample_count = min(12, total_frames_hint)
-            indices = sorted(
-                {int(round(i * (total_frames_hint - 1) / (sample_count - 1)))
-                 for i in range(1, sample_count)}
-            )
-            for idx in indices:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, float(idx))
-                ok, frm = cap.read()
-                if ok and frm is not None and frm.shape[:2] == (height, width):
-                    sample_frames.append(frm)
+        # 使用真实总帧数保证严格闭环（废弃旧版 max(..., 75.0) 硬下限）
+        if total_frames_hint > 0:
+            actual_total_frames = total_frames_hint
         else:
-            while len(sample_frames) < 12:
-                ok, frm = cap.read()
-                if not ok or frm is None:
+            counted = 1
+            while True:
+                ok, _frm = cap.read()
+                if not ok:
                     break
-                if frm.shape[:2] == (height, width):
-                    sample_frames.append(frm)
+                counted += 1
+            actual_total_frames = counted
 
-        face_mask, body_mask, sparkle_mask, face_cx, face_cy = _compute_hybrid_masks(
-            sample_frames, first_frame, np, cv2
-        )
-        processor = _HybridPostProcessor(
-            height=height,
+        processor = Safe25DPostProcessor(
             width=width,
-            face_mask=face_mask,
-            body_mask=body_mask,
-            sparkle_mask=sparkle_mask,
-            face_cx=face_cx,
-            face_cy=face_cy,
+            height=height,
+            landmarks_ori=landmarks_ori,
             np_mod=np,
             cv2_mod=cv2,
-            enable_face_clarity=enable_face_clarity,
             strength=strength,
         )
 
-        # 复位到第 0 帧并启动 ffmpeg 流式编码管线
+        # 复位到第 0 帧并启动偶数维度安全的 ffmpeg 流式编码管线
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
         output_mp4.parent.mkdir(parents=True, exist_ok=True)
-        tmp_out = output_mp4.with_suffix(".hybrid.tmp.mp4")
-        frame_denom = max(float(total_frames_hint), 75.0)
+        tmp_out = output_mp4.with_suffix(".safe25d.tmp.mp4")
+        frame_denom = float(max(actual_total_frames, 1))
 
-        ffmpeg_cmd = [
+        ffmpeg_cmd = _build_h264_ffmpeg_cmd(
             ffmpeg_bin,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgr24",
-            "-s",
-            f"{width}x{height}",
-            "-r",
-            f"{fps:.3f}",
-            "-i",
-            "-",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "18",
-            "-preset",
-            "veryfast",
-            "-movflags",
-            "+faststart",
-            str(tmp_out),
-        ]
+            width=width,
+            height=height,
+            fps=fps,
+            output_path=tmp_out,
+        )
         proc = _subprocess.Popen(
             ffmpeg_cmd,
             stdin=_subprocess.PIPE,
@@ -1019,7 +1259,7 @@ def _apply_hybrid_25d_postprocess_sync(
             tmp_out.unlink(missing_ok=True)
             err_text = stderr_bytes.decode("utf-8", errors="replace").strip()[:240]
             raise RuntimeError(
-                f"ffmpeg hybrid encode failed (rc={rc}, frames={written}): {err_text}"
+                f"ffmpeg safe 2.5D encode failed (rc={rc}, frames={written}): {err_text}"
             )
 
         os.replace(tmp_out, output_mp4)
@@ -1033,14 +1273,19 @@ async def apply_hybrid_25d_postprocess(
     output_mp4: Path,
     *,
     motion: str = "idle",
-    enable_face_clarity: bool = True,
+    landmarks_ori: Any | None = None,
+    enable_face_clarity: bool = False,
     strength: float = 1.0,
 ) -> Path:
-    """GPU + 2.5D 混合全身后处理管线（未安装 `ffmpeg` 或异常时安全回退 `input_mp4`）。"""
+    """安全 2.5D 后处理管线（未安装 `ffmpeg` 或异常时安全回退 `input_mp4`）。
+
+    注：`enable_face_clarity` 参数仅作签名兼容保留，v3 已彻底废弃局部 unsharp 锐化。
+    """
+    del enable_face_clarity
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         logger.warning(
-            "ffmpeg not found; skipping hybrid 2.5D postprocess and returning raw GPU MP4."
+            "ffmpeg not found; skipping Safe 2.5D postprocess and returning raw GPU MP4."
         )
         return input_mp4
 
@@ -1050,13 +1295,13 @@ async def apply_hybrid_25d_postprocess(
             Path(input_mp4),
             Path(output_mp4),
             motion=motion,
-            enable_face_clarity=enable_face_clarity,
+            landmarks_ori=landmarks_ori,
             strength=strength,
             ffmpeg_bin=ffmpeg_bin,
         )
     except Exception as exc:
         logger.warning(
-            "Hybrid 2.5D postprocess failed (%s); falling back to raw GPU MP4.",
+            "Safe 2.5D postprocess failed (%s); falling back to raw GPU MP4.",
             str(exc)[:240],
         )
         return input_mp4
@@ -1144,11 +1389,12 @@ class LivePortraitCliEngine:
         work_dir: Path,
         motion: str,
     ) -> tuple[list[str], str, float]:
-        """构建二次元友好且按动作定制的 LivePortrait CLI 命令。"""
+        """构建二次元友好且按动作定制的 v3 LivePortrait CLI 降级命令。"""
         animation_region, driving_multiplier = _motion_region_for_template(
             motion, driving_template
         )
         crop_scale = _motion_crop_scale(motion)
+        det_thresh = _motion_det_thresh(motion)
         cmd = [
             sys.executable,
             str(script_path),
@@ -1162,10 +1408,11 @@ class LivePortraitCliEngine:
             "--flag_stitching",
             "--flag_pasteback",
             "--flag_relative_motion",
+            "--no_flag_normalize_lip",
             "--driving_option",
             "expression-friendly",
             "--det_thresh",
-            "0.1",
+            str(det_thresh),
             "--scale",
             str(crop_scale),
             "--animation_region",
@@ -1353,7 +1600,22 @@ class LivePortraitCliEngine:
 
 
 class LivePortraitResidentEngine:
-    """常驻 GPU 显存的 LivePortrait 推理引擎（P3，懒加载 + 动态配置热更新 + OOM 安全卸载）。"""
+    """常驻 GPU 显存的 v3 LivePortrait 直驱推理引擎（`LivePortraitWrapper` + `Cropper`）。
+
+    核心特性：
+    - 显式管理常驻生命周期：`load()` / `is_loaded` / `unload()`（释放显存并执行
+      `gc.collect()` + `torch.cuda.empty_cache()` + `torch.cuda.ipc_collect()`）；
+    - 分级人脸检测阈值：优先 `det_thresh=0.35`，未检出再降一次到 `0.25`（绝不压至 `0.1`）；
+    - 显式合成 T4 视觉验收通过的 5 套 v3b 动作曲线（75 帧 25fps 3.0s 完美闭环），
+      使用官方转置欧拉角 `R_new = R_delta @ R_s`；
+    - 直接读取原图坐标系 203 点关键点传给 `Safe25DPostProcessor`（绝不再乘 `M_c2o`！）；
+    - 输出 H.264 `yuv420p` MP4（`crf 18`, `-movflags +faststart`，奇数宽高自动偶数 padding）。
+    """
+
+    DET_THRESH_TIERS: tuple[float, ...] = (0.35, 0.25)
+    DEFAULT_CROP_SCALE: float = 2.3
+    DEFAULT_N_FRAMES: int = 75
+    DEFAULT_FPS: int = 25
 
     def __init__(
         self,
@@ -1362,7 +1624,7 @@ class LivePortraitResidentEngine:
         liveportrait_dir: Path | str | None = None,
         enable_hybrid_postprocess: bool = True,
         fallback_cli_engine: LivePortraitCliEngine | None = None,
-        pipeline_factory: Callable[[Path], Any] | None = None,
+        engine_factory: Callable[[Path], Any] | None = None,
     ) -> None:
         self.drive_root = Path(drive_root)
         env_dir = os.environ.get("LIVEPORTRAIT_DIR", "").strip()
@@ -1378,9 +1640,14 @@ class LivePortraitResidentEngine:
             liveportrait_dir=self.liveportrait_dir,
             enable_hybrid_postprocess=self.enable_hybrid_postprocess,
         )
-        self._pipeline_factory = pipeline_factory
-        self._pipeline: Any = None
+        self._engine_factory = engine_factory
+        self._bundle: Any = None
         self._lock = asyncio.Lock()
+
+    @property
+    def is_loaded(self) -> bool:
+        """常驻 `LivePortraitWrapper` + `Cropper` 是否已加载到显存/内存。"""
+        return self._bundle is not None
 
     def _resolve_lp_dir(self) -> Path:
         candidates: list[Path] = []
@@ -1396,89 +1663,499 @@ class LivePortraitResidentEngine:
             f"{self.drive_root / 'models' / 'liveportrait'}."
         )
 
-    def _default_pipeline_factory(self, lp_dir: Path) -> Any:
+    def _default_engine_factory(self, lp_dir: Path) -> Any:
         lp_str = str(lp_dir)
         if lp_str not in sys.path:
             sys.path.insert(0, lp_str)
 
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
+        import torch  # type: ignore[import-not-found]
         from src.config.crop_config import CropConfig  # type: ignore[import-not-found]
         from src.config.inference_config import InferenceConfig  # type: ignore[import-not-found]
-        from src.live_portrait_pipeline import LivePortraitPipeline  # type: ignore[import-not-found]
+        from src.live_portrait_wrapper import LivePortraitWrapper  # type: ignore[import-not-found]
+        from src.utils.camera import get_rotation_matrix  # type: ignore[import-not-found]
+        from src.utils.crop import (  # type: ignore[import-not-found]
+            paste_back,
+            prepare_paste_back,
+        )
+        from src.utils.cropper import Cropper  # type: ignore[import-not-found]
 
-        inf_cfg = InferenceConfig(
-            flag_do_crop=True,
-            flag_stitching=True,
-            flag_pasteback=True,
-            flag_relative_motion=True,
-            driving_option="expression-friendly",
-            flag_normalize_lip=False,
-            flag_use_half_precision=True,
+        # 默认构造后逐项安全赋值，规避不同 LivePortrait 版本构造函数关键字差异引发 TypeError
+        inf_cfg = InferenceConfig()
+        for attr, value in (
+            ("flag_do_crop", True),
+            ("flag_do_rot", True),
+            ("flag_stitching", True),
+            ("flag_pasteback", True),
+            ("flag_normalize_lip", False),
+            ("flag_eye_retargeting", False),
+            ("flag_lip_retargeting", False),
+            ("flag_use_half_precision", True),
+        ):
+            if hasattr(inf_cfg, attr):
+                setattr(inf_cfg, attr, value)
+        # 确保 mask_crop 已从资源文件载入（避免 prepare_paste_back 收到 None）
+        if getattr(inf_cfg, "mask_crop", None) is None:
+            mask_path = getattr(inf_cfg, "mask_crop_path", None)
+            if mask_path and Path(str(mask_path)).is_file():
+                inf_cfg.mask_crop = cv2.imread(str(mask_path), cv2.IMREAD_COLOR)
+
+        crop_cfg = CropConfig()
+        for attr, value in (
+            ("scale", self.DEFAULT_CROP_SCALE),
+            ("det_thresh", self.DET_THRESH_TIERS[0]),
+            ("flag_do_rot", True),
+        ):
+            if hasattr(crop_cfg, attr):
+                setattr(crop_cfg, attr, value)
+
+        wrapper = LivePortraitWrapper(inference_cfg=inf_cfg)
+        cropper = Cropper(crop_cfg=crop_cfg)
+        return SimpleNamespace(
+            wrapper=wrapper,
+            cropper=cropper,
+            inf_cfg=inf_cfg,
+            crop_cfg=crop_cfg,
+            get_rotation_matrix=get_rotation_matrix,
+            prepare_paste_back=prepare_paste_back,
+            paste_back=paste_back,
+            np_mod=np,
+            cv2_mod=cv2,
+            torch_mod=torch,
         )
-        crop_cfg = CropConfig(
-            scale=2.45,
-            det_thresh=0.1,
+
+    def load(self) -> Any:
+        """同步加载并缓存 `LivePortraitWrapper` + `Cropper` 实例。"""
+        if self._bundle is not None:
+            return self._bundle
+        lp_dir = self._resolve_lp_dir()
+        factory = self._engine_factory or self._default_engine_factory
+        load_t0 = time.monotonic()
+        self._bundle = factory(lp_dir)
+        load_ms = int((time.monotonic() - load_t0) * 1000)
+        logger.info(
+            "Loaded resident v3 LivePortrait wrapper+cropper from %s in %dms.",
+            lp_dir,
+            load_ms,
         )
-        return LivePortraitPipeline(inference_cfg=inf_cfg, crop_cfg=crop_cfg)
+        return self._bundle
 
     def unload(self) -> None:
-        """主动释放常驻显存中的 LivePortraitPipeline 实例与 CUDA 缓存。"""
-        pipeline = self._pipeline
-        self._pipeline = None
-        if pipeline is not None:
-            for attr in ("live_portrait_wrapper", "cropper"):
-                if hasattr(pipeline, attr):
+        """主动释放常驻显存中的全部模型引用与 CUDA 缓存。"""
+        bundle = self._bundle
+        self._bundle = None
+        if bundle is not None:
+            for attr in ("wrapper", "cropper", "prepare_paste_back", "paste_back"):
+                if hasattr(bundle, attr):
                     try:
-                        setattr(pipeline, attr, None)
+                        setattr(bundle, attr, None)
                     except Exception:
                         try:
-                            delattr(pipeline, attr)
+                            delattr(bundle, attr)
                         except Exception:
                             pass
-            del pipeline
+            del bundle
         gc.collect()
         default_cuda_cleanup()
 
     @staticmethod
-    def _update_pipeline_configs(
-        pipeline: Any,
-        *,
-        animation_region: str,
-        driving_multiplier: float,
-        crop_scale: float,
-    ) -> None:
-        wrapper = getattr(pipeline, "live_portrait_wrapper", None)
-        inf_targets = [
-            getattr(wrapper, "inference_cfg", None) if wrapper is not None else None,
-            getattr(pipeline, "inference_cfg", None),
+    def _set_crop_det_thresh(cropper: Any, crop_cfg: Any, thresh: float, scale: float) -> None:
+        targets = [
+            crop_cfg,
+            getattr(cropper, "crop_cfg", None),
         ]
-        for inf_cfg in inf_targets:
-            if inf_cfg is None:
+        for cfg in targets:
+            if cfg is None:
                 continue
+            if hasattr(cfg, "det_thresh"):
+                cfg.det_thresh = float(thresh)
+            if hasattr(cfg, "scale"):
+                cfg.scale = float(scale)
+            if hasattr(cfg, "flag_do_rot"):
+                cfg.flag_do_rot = True
+        face_wrapper = getattr(cropper, "face_analysis_wrapper", None)
+        det_model = getattr(face_wrapper, "det_model", None) if face_wrapper is not None else None
+        if det_model is not None and hasattr(det_model, "det_thresh"):
+            det_model.det_thresh = float(thresh)
+
+    def _crop_with_staged_thresh(
+        self,
+        cropper: Any,
+        crop_cfg: Any,
+        img_rgb: Any,
+    ) -> tuple[dict[str, Any], float]:
+        """分级阈值人脸检测：`0.35 -> 0.25`（绝不再压到极易误检的 `0.1`）。"""
+        last_err: Exception | None = None
+        for thresh in self.DET_THRESH_TIERS:
+            self._set_crop_det_thresh(cropper, crop_cfg, thresh, self.DEFAULT_CROP_SCALE)
+            try:
+                info = cropper.crop_source_image(img_rgb, crop_cfg)
+            except TypeError:
+                info = cropper.crop_source_image(img_rgb)
+            except Exception as exc:
+                last_err = exc
+                continue
+            if isinstance(info, dict) and info.get("img_crop_256x256") is not None:
+                return info, thresh
+        if last_err is not None:
+            classified = classify_inference_error(str(last_err))
+            if isinstance(classified, GpuOomError):
+                raise classified from last_err
+            raise NoFaceDetectedError(
+                f"No face detected with det_thresh tiers {self.DET_THRESH_TIERS}: {last_err}"
+            ) from last_err
+        raise NoFaceDetectedError(
+            f"No face detected with det_thresh tiers {self.DET_THRESH_TIERS}."
+        )
+
+    @staticmethod
+    def _extract_landmarks_ori(crop_info: Mapping[str, Any]) -> Any | None:
+        """提取原图坐标系 203 点关键点（绝不再乘 `M_c2o`！）。"""
+        if crop_info.get("lmk_ori") is not None:
+            return crop_info["lmk_ori"]
+        return crop_info.get("lmk_crop")
+
+    @staticmethod
+    def _to_numpy_21x3(val: Any, np_mod: Any) -> Any:
+        if hasattr(val, "detach"):
+            arr = val.detach().cpu().float().numpy()
+        else:
+            arr = np_mod.asarray(val, dtype=np_mod.float32)
+        if arr.ndim == 2 and arr.shape[1] >= 63:
+            arr = arr[:, :63].reshape(arr.shape[0], 21, 3)
+        return arr.reshape(1, 21, 3).astype(np_mod.float32)
+
+    @staticmethod
+    def _compute_eye_delta_np(
+        wrapper: Any,
+        x_s: Any,
+        landmarks_ori: Any | None,
+        eye_target: float,
+        np_mod: Any,
+        torch_mod: Any | None,
+    ) -> Any:
+        """调用 `wrapper.retarget_eye` 计算单次目标开合度的基础 `(1, 21, 3)` 眼部增量。"""
+        if landmarks_ori is None or not hasattr(wrapper, "retarget_eye"):
+            return np_mod.zeros((1, 21, 3), dtype=np_mod.float32)
+        c_d_eyes = [[float(eye_target)]]
+        if hasattr(wrapper, "calc_combined_eye_ratio"):
+            combined = wrapper.calc_combined_eye_ratio(c_d_eyes, landmarks_ori)
+        else:
+            raw_ratio = np_mod.array([[0.35, 0.35, float(eye_target)]], dtype=np_mod.float32)
+            combined = (
+                torch_mod.from_numpy(raw_ratio)
+                if torch_mod is not None and hasattr(torch_mod, "from_numpy")
+                else raw_ratio
+            )
+        delta_raw = wrapper.retarget_eye(x_s, combined)
+        return LivePortraitResidentEngine._to_numpy_21x3(delta_raw, np_mod)
+
+    @staticmethod
+    def _resolve_source_rotation(
+        x_s_info: Mapping[str, Any],
+        get_rotation_matrix_fn: Callable[[Any, Any, Any], Any] | None,
+        np_mod: Any,
+        torch_mod: Any | None,
+    ) -> Any:
+        """从 `x_s_info` 解析源图旋转矩阵 `R_s`（优先使用 `pitch/yaw/roll`，兼容显式 `R`）。"""
+        if "R" in x_s_info and x_s_info["R"] is not None:
+            return x_s_info["R"]
+
+        pitch = x_s_info["pitch"]
+        yaw = x_s_info["yaw"]
+        roll = x_s_info["roll"]
+
+        if (
+            get_rotation_matrix_fn is not None
+            and torch_mod is not None
+            and hasattr(pitch, "device")
+        ):
+            return get_rotation_matrix_fn(pitch, yaw, roll)
+
+        def _to_float(val: Any) -> float:
+            if hasattr(val, "detach"):
+                return float(val.detach().cpu().reshape(-1)[0].item())
+            return float(np_mod.asarray(val).reshape(-1)[0])
+
+        R_np = _euler_deg_to_rot(
+            _to_float(pitch),
+            _to_float(yaw),
+            _to_float(roll),
+            np_mod=np_mod,
+        ).reshape(1, 3, 3)
+        if torch_mod is not None and hasattr(pitch, "device") and hasattr(torch_mod, "from_numpy"):
+            return torch_mod.from_numpy(R_np).to(device=pitch.device, dtype=pitch.dtype)
+        return R_np
+
+    @staticmethod
+    def _compose_v3_split_deltas(
+        motion: str,
+        spec: Mapping[str, Any],
+        eye_delta_base: Any,
+        np_mod: Any,
+    ) -> tuple[Any, Any]:
+        """分别返回 `(canonical_exp_delta, x_space_eye_delta)`（shape 均为 `(1, 21, 3)`）。
+
+        - `canonical_exp_delta` 位于规范空间，加在 `exp_s` 上（参与 `s_s` 缩放）；
+        - `x_space_eye_delta` 位于 `x_s` 空间（来自 `retarget_eye`），**不乘 `s_s`**，
+          直接加在 `x_d_i_new` 上，确保近/远景眨眼深度恒定；
+        - 两条路径均严格清零全部被禁止的唇部关键点（`smile` 清零 `eye_delta` 全部唇部索引
+          以及 `canonical_exp_delta` 的 `kp[17]`/`kp[19]`；非 `smile` 清零全部唇部索引）。
+        """
+        clean_motion = str(motion).strip().lower()
+        canonical_exp_delta = np_mod.zeros((1, 21, 3), dtype=np_mod.float32)
+        x_space_eye_delta = np_mod.zeros((1, 21, 3), dtype=np_mod.float32)
+
+        w_eye = float(spec["eye_weight"]) * float(spec["eye_scale"])
+        if w_eye > 0.0:
+            if spec.get("wink_isolated"):
+                masked_eye = np_mod.zeros((1, 21, 3), dtype=np_mod.float32)
+                for idx in ANIME_WINK_EYE_KP_INDICES:
+                    masked_eye[0, idx, :] = eye_delta_base[0, idx, :]
+                x_space_eye_delta += w_eye * masked_eye
+            else:
+                x_space_eye_delta += w_eye * eye_delta_base
+
+        # 无论是否 smile，均严禁 retarget_eye 残留微扰任何唇部关键点
+        for lip_idx in ANIME_LIP_KP_INDICES:
+            x_space_eye_delta[0, lip_idx, :] = 0.0
+
+        if clean_motion == "smile":
+            canonical_exp_delta += _build_v3_smile_exp_delta(np_mod, float(spec["smile_weight"]))
+            canonical_exp_delta[0, 17, :] = 0.0
+            canonical_exp_delta[0, 19, :] = 0.0
+        else:
+            for lip_idx in ANIME_LIP_KP_INDICES:
+                canonical_exp_delta[0, lip_idx, :] = 0.0
+
+        return canonical_exp_delta, x_space_eye_delta
+
+    @staticmethod
+    def _compose_v3_frame_delta(
+        motion: str,
+        spec: Mapping[str, Any],
+        eye_delta_base: Any,
+        np_mod: Any,
+    ) -> Any:
+        """合成单帧 `(1, 21, 3)` 总增量（保留兼容；推理循环用 `_compose_v3_split_deltas`）。"""
+        canon_d, eye_d = LivePortraitResidentEngine._compose_v3_split_deltas(
+            motion, spec, eye_delta_base, np_mod
+        )
+        return canon_d + eye_d
+
+    def _render_direct_sync(
+        self,
+        bundle: Any,
+        *,
+        input_path: Path,
+        mp4_output_path: Path,
+        motion: str,
+        max_image_side: int = 720,
+    ) -> Path:
+        import subprocess as _subprocess
+
+        wrapper = bundle.wrapper
+        cropper = bundle.cropper
+        inf_cfg = getattr(bundle, "inf_cfg", None)
+        crop_cfg = getattr(bundle, "crop_cfg", None) or getattr(cropper, "crop_cfg", None)
+        get_rot_fn = getattr(bundle, "get_rotation_matrix", None)
+        np_mod = getattr(bundle, "np_mod", None)
+        cv2_mod = getattr(bundle, "cv2_mod", None)
+        torch_mod = getattr(bundle, "torch_mod", None)
+        if np_mod is None:
+            import numpy as np_mod  # type: ignore[import-not-found,no-redef]
+        if cv2_mod is None:
+            import cv2 as cv2_mod  # type: ignore[import-not-found,no-redef]
+
+        img_bgr = cv2_mod.imread(str(input_path), cv2_mod.IMREAD_COLOR)
+        if img_bgr is None:
+            raise InferenceFailedError(f"Failed to read input image: {input_path}")
+
+        # 超大图预缩放：最长边超过 max_image_side 时等比 INTER_AREA 下采样
+        orig_h, orig_w = img_bgr.shape[:2]
+        safe_max_side = max(64, int(max_image_side))
+        if max(orig_w, orig_h) > safe_max_side:
+            resize_scale = safe_max_side / float(max(orig_w, orig_h))
+            new_w = max(2, int(round(orig_w * resize_scale)))
+            new_h = max(2, int(round(orig_h * resize_scale)))
+            img_bgr = cv2_mod.resize(img_bgr, (new_w, new_h), interpolation=cv2_mod.INTER_AREA)
+            orig_h, orig_w = img_bgr.shape[:2]
+
+        img_rgb = cv2_mod.cvtColor(img_bgr, cv2_mod.COLOR_BGR2RGB)
+
+        crop_info, used_thresh = self._crop_with_staged_thresh(cropper, crop_cfg, img_rgb)
+        landmarks_ori = self._extract_landmarks_ori(crop_info)
+        logger.info(
+            "Direct v3 crop succeeded: motion=%s size=%dx%d det_thresh=%.2f scale=%.2f has_lmk=%s",
+            motion,
+            orig_w,
+            orig_h,
+            used_thresh,
+            self.DEFAULT_CROP_SCALE,
+            landmarks_ori is not None,
+        )
+
+        # 显式强制 pipeline 关键安全开关（不让隐式 retargeting 覆盖 R_new）
+        if inf_cfg is not None:
             for attr, value in (
-                ("flag_do_crop", True),
+                ("flag_do_rot", True),
                 ("flag_stitching", True),
                 ("flag_pasteback", True),
-                ("flag_relative_motion", True),
-                ("driving_option", "expression-friendly"),
                 ("flag_normalize_lip", False),
-                ("animation_region", animation_region),
-                ("driving_multiplier", driving_multiplier),
+                ("flag_eye_retargeting", False),
+                ("flag_lip_retargeting", False),
             ):
                 if hasattr(inf_cfg, attr):
                     setattr(inf_cfg, attr, value)
 
-        cropper = getattr(pipeline, "cropper", None)
-        crop_targets = [
-            getattr(cropper, "crop_cfg", None) if cropper is not None else None,
-            getattr(pipeline, "crop_cfg", None),
-        ]
-        for crop_cfg in crop_targets:
-            if crop_cfg is None:
-                continue
-            if hasattr(crop_cfg, "scale"):
-                crop_cfg.scale = crop_scale
-            if hasattr(crop_cfg, "det_thresh"):
-                crop_cfg.det_thresh = 0.1
+        clean_motion = str(motion).strip().lower()
+        target_eye_ratio = 0.22 if clean_motion == "smile" else 0.06
+        img_crop_256 = crop_info["img_crop_256x256"]
+
+        def _no_grad() -> Any:
+            if torch_mod is not None and hasattr(torch_mod, "no_grad"):
+                return torch_mod.no_grad()
+            return contextlib.nullcontext()
+
+        with _no_grad():
+            I_s = wrapper.prepare_source(img_crop_256)
+            x_s_info = wrapper.get_kp_info(I_s)
+            f_s = wrapper.extract_feature_3d(I_s)
+            x_s = wrapper.transform_keypoint(x_s_info)
+
+            x_c_s = x_s_info["kp"]
+            R_s = self._resolve_source_rotation(x_s_info, get_rot_fn, np_mod, torch_mod)
+            exp_s = x_s_info["exp"]
+            s_s = x_s_info["scale"]
+            t_s = x_s_info["t"]
+
+            # 预计算对应动作的眼部 retarget 增量基向量（位于 x_s 空间，只算一次）
+            eye_delta_base = self._compute_eye_delta_np(
+                wrapper, x_s, landmarks_ori, target_eye_ratio, np_mod, torch_mod
+            )
+
+        # 对齐 LivePortrait 真实张量形状：scale (1, 1) -> (1, 1, 1)；t (1, 3) -> 仅加 x,y
+        s_s_3d = s_s[..., None] if len(s_s.shape) == 2 else s_s
+        t_s_xy = t_s[:, None, 0:2] if len(t_s.shape) == 2 else t_s[:, :, 0:2]
+
+        mask_crop = getattr(inf_cfg, "mask_crop", None) if inf_cfg is not None else None
+        M_c2o = crop_info.get("M_c2o")
+        prepare_pb = getattr(bundle, "prepare_paste_back", None)
+        paste_pb = getattr(bundle, "paste_back", None)
+        mask_ori_float = None
+        if prepare_pb is not None and paste_pb is not None and M_c2o is not None:
+            mask_ori_float = prepare_pb(mask_crop, M_c2o, dsize=(orig_w, orig_h))
+
+        # 安全 2.5D 后处理器直接消费原图坐标系 203 点关键点（绝不乘 M_c2o）
+        safe_post = (
+            Safe25DPostProcessor(
+                width=orig_w,
+                height=orig_h,
+                landmarks_ori=landmarks_ori,
+                np_mod=np_mod,
+                cv2_mod=cv2_mod,
+                strength=1.0,
+            )
+            if self.enable_hybrid_postprocess
+            else None
+        )
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            raise InferenceFailedError("ffmpeg binary not found; cannot encode MP4 output.")
+
+        mp4_output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = mp4_output_path.with_suffix(".v3.tmp.mp4")
+        ffmpeg_cmd = _build_h264_ffmpeg_cmd(
+            ffmpeg_bin,
+            width=orig_w,
+            height=orig_h,
+            fps=float(self.DEFAULT_FPS),
+            output_path=tmp_out,
+        )
+
+        proc = _subprocess.Popen(
+            ffmpeg_cmd,
+            stdin=_subprocess.PIPE,
+            stdout=_subprocess.PIPE,
+            stderr=_subprocess.PIPE,
+        )
+        n_frames = self.DEFAULT_N_FRAMES
+        fps = float(self.DEFAULT_FPS)
+        duration_sec = n_frames / fps
+
+        def _as_like(arr: Any, ref: Any) -> Any:
+            if (
+                torch_mod is not None
+                and hasattr(ref, "device")
+                and hasattr(torch_mod, "from_numpy")
+            ):
+                return torch_mod.from_numpy(arr).to(device=ref.device, dtype=ref.dtype)
+            return arr
+
+        try:
+            assert proc.stdin is not None
+            with _no_grad():
+                for frame_idx in range(n_frames):
+                    t_sec = frame_idx / fps
+                    spec = sample_v3_motion_spec(clean_motion, t_sec, duration_sec=duration_sec)
+                    R_delta_np = _euler_deg_to_rot(
+                        float(spec["pitch"]),
+                        float(spec["yaw"]),
+                        float(spec["roll"]),
+                        np_mod=np_mod,
+                    ).reshape(1, 3, 3)
+                    R_delta = _as_like(R_delta_np, R_s)
+                    # 与 LivePortrait 官方 relative_motion 一致：R_new = R_delta @ R_s
+                    R_new = R_delta @ R_s
+
+                    canon_exp_delta_np, x_eye_delta_np = self._compose_v3_split_deltas(
+                        clean_motion, spec, eye_delta_base, np_mod
+                    )
+                    exp_new = exp_s + _as_like(canon_exp_delta_np, exp_s)
+                    x_d_i_new = s_s_3d * (x_c_s @ R_new + exp_new)
+                    x_d_i_new[:, :, 0:2] = x_d_i_new[:, :, 0:2] + t_s_xy
+                    # retarget_eye 增量位于 x_s 空间，直接叠加（绝不再乘 s_s）
+                    x_d_i_new = x_d_i_new + _as_like(x_eye_delta_np, x_d_i_new)
+                    if hasattr(wrapper, "stitching"):
+                        x_d_i_new = wrapper.stitching(x_s, x_d_i_new)
+
+                    out_dct = wrapper.warp_decode(f_s, x_s, x_d_i_new)
+                    frame_crop_rgb = wrapper.parse_output(out_dct["out"])[0]
+                    if mask_ori_float is not None and paste_pb is not None and M_c2o is not None:
+                        frame_rgb = paste_pb(frame_crop_rgb, M_c2o, img_rgb, mask_ori_float)
+                    else:
+                        frame_rgb = cv2_mod.resize(
+                            frame_crop_rgb, (orig_w, orig_h), interpolation=cv2_mod.INTER_LINEAR
+                        )
+                    frame_bgr = cv2_mod.cvtColor(
+                        np_mod.asarray(frame_rgb, dtype=np_mod.uint8),
+                        cv2_mod.COLOR_RGB2BGR,
+                    )
+                    if safe_post is not None:
+                        phase = 2.0 * math.pi * (frame_idx / float(n_frames))
+                        frame_bgr = safe_post.process_frame(frame_bgr, phase)
+                    proc.stdin.write(frame_bgr.tobytes())
+
+            proc.stdin.close()
+            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            rc = proc.wait(timeout=60)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+            tmp_out.unlink(missing_ok=True)
+            raise
+
+        if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            tmp_out.unlink(missing_ok=True)
+            err_text = stderr_bytes.decode("utf-8", errors="replace").strip()[:240]
+            raise InferenceFailedError(
+                f"ffmpeg v3 encode failed (rc={rc}): {err_text}"
+            )
+
+        os.replace(tmp_out, mp4_output_path)
+        return mp4_output_path
 
     async def render(
         self,
@@ -1490,42 +2167,17 @@ class LivePortraitResidentEngine:
         max_image_side: int,
         driving_template: Path | None,
     ) -> Path:
-        if driving_template is not None and driving_template.is_file():
-            resolved_template = driving_template
-        else:
-            try:
-                resolved_template = resolve_driving_template(self.drive_root, motion)
-            except InferenceFailedError:
-                templates_dir = self.drive_root / "driving_templates"
-                logger.info(
-                    "Driving templates missing in %s; auto-generating anime v%d .pkl templates.",
-                    templates_dir,
-                    ANIME_TEMPLATE_VERSION,
-                )
-                await asyncio.to_thread(generate_anime_motion_templates, templates_dir)
-                resolved_template = resolve_driving_template(self.drive_root, motion)
-
         async with self._lock:
-            if self._pipeline is None:
+            if not self.is_loaded:
                 try:
-                    lp_dir = self._resolve_lp_dir()
-                    factory = self._pipeline_factory or self._default_pipeline_factory
-                    load_t0 = time.monotonic()
-                    self._pipeline = await asyncio.to_thread(factory, lp_dir)
-                    load_ms = int((time.monotonic() - load_t0) * 1000)
-                    logger.info(
-                        "Loaded resident LivePortraitPipeline from %s in %dms.",
-                        lp_dir,
-                        load_ms,
-                    )
+                    await asyncio.to_thread(self.load)
                 except Exception as exc:
                     classified = classify_inference_error(str(exc))
                     if isinstance(classified, GpuOomError):
                         self.unload()
                         raise classified from exc
                     logger.warning(
-                        "Resident LivePortraitPipeline init failed (%s); "
-                        "falling back to CLI engine.",
+                        "Resident v3 wrapper+cropper init failed (%s); falling back to CLI engine.",
                         str(exc)[:240],
                     )
                     return await self._fallback_cli.render(
@@ -1534,51 +2186,29 @@ class LivePortraitResidentEngine:
                         motion=motion,
                         output_format=output_format,
                         max_image_side=max_image_side,
-                        driving_template=resolved_template,
+                        driving_template=driving_template,
                     )
 
-            animation_region, driving_multiplier = _motion_region_for_template(
-                motion, resolved_template
-            )
-            crop_scale = _motion_crop_scale(motion)
-            self._update_pipeline_configs(
-                self._pipeline,
-                animation_region=animation_region,
-                driving_multiplier=driving_multiplier,
-                crop_scale=crop_scale,
-            )
-
-            work_dir = output_path.parent / "lp_out"
-            await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
-            args = SimpleNamespace(
-                source=str(input_path),
-                driving=str(resolved_template),
-                output_dir=str(work_dir),
-                flag_crop_driving_video=False,
-                audio_priority="driving",
-                flag_do_crop=True,
-                flag_stitching=True,
-                flag_pasteback=True,
-                flag_relative_motion=True,
-                driving_option="expression-friendly",
-                flag_normalize_lip=False,
-                animation_region=animation_region,
-                driving_multiplier=driving_multiplier,
-                scale=crop_scale,
-                det_thresh=0.1,
-            )
-
+            bundle = self._bundle
+            raw_mp4 = output_path.parent / "v3_out.mp4"
             logger.info(
-                "Running resident LivePortrait: motion=%s template=%s "
-                "animation_region=%s multiplier=%.2f scale=%.2f",
+                "Running resident v3 direct LivePortrait: motion=%s safe_25d=%s",
                 motion,
-                resolved_template.name,
-                animation_region,
-                driving_multiplier,
-                crop_scale,
+                self.enable_hybrid_postprocess,
             )
             try:
-                exec_result = await asyncio.to_thread(self._pipeline.execute, args)
+                rendered_mp4 = await asyncio.to_thread(
+                    self._render_direct_sync,
+                    bundle,
+                    input_path=input_path,
+                    mp4_output_path=raw_mp4,
+                    motion=motion,
+                    max_image_side=max_image_side,
+                )
+            except WorkerInferenceError as exc:
+                if isinstance(exc, GpuOomError):
+                    self.unload()
+                raise
             except Exception as exc:
                 classified = classify_inference_error(str(exc))
                 if isinstance(classified, GpuOomError):
@@ -1586,30 +2216,7 @@ class LivePortraitResidentEngine:
                     raise classified from exc
                 raise classified from exc
 
-        if isinstance(exec_result, tuple | list) and len(exec_result) >= 2:
-            wfp_raw, wfp_concat_raw = exec_result[0], exec_result[1]
-        else:
-            wfp_raw, wfp_concat_raw = exec_result, None
-
-        if wfp_concat_raw:
-            concat_path = Path(str(wfp_concat_raw))
-            await asyncio.to_thread(concat_path.unlink, missing_ok=True)
-
-        if not wfp_raw:
-            raise InferenceFailedError("Resident LivePortrait returned an empty output path.")
-        rendered_mp4 = Path(str(wfp_raw))
-        if not await asyncio.to_thread(rendered_mp4.is_file):
-            raise InferenceFailedError("Resident LivePortrait output MP4 does not exist.")
-
         await asyncio.to_thread(output_path.parent.mkdir, parents=True, exist_ok=True)
-        if self.enable_hybrid_postprocess:
-            hybrid_mp4 = output_path.parent / "hybrid_out.mp4"
-            rendered_mp4 = await apply_hybrid_25d_postprocess(
-                rendered_mp4,
-                hybrid_mp4,
-                motion=motion,
-            )
-
         fmt = output_format.strip().lower()
         if fmt == "mp4":
             await asyncio.to_thread(shutil.move, str(rendered_mp4), str(output_path))
