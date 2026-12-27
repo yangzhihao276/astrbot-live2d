@@ -1082,3 +1082,28 @@ async def test_local_tuning_options_forwarded_to_engine(tmp_path: Path) -> None:
     assert isinstance(opts, LocalRenderOptions)
     assert opts.motion_strength == pytest.approx(1.4)
     assert opts.enable_atmosphere is False
+
+
+async def test_models_dir_forwarded_to_local_engine_and_options(tmp_path: Path) -> None:
+    # Default real Local25DEngine receives storage_dir / "models"
+    storage_dir = tmp_path / "real_storage"
+    plugin_real = Live2DPlugin(
+        FakeContext(),
+        _base_config(),
+        storage_dir=storage_dir,
+    )
+    assert plugin_real.local_engine.models_dir == storage_dir / "models"
+
+    # QueueManager forwards models_dir from local_engine into LocalRenderOptions
+    engine = RecordingLocalEngine()
+    custom_models = tmp_path / "custom_models"
+    engine.models_dir = custom_models  # type: ignore[attr-defined]
+    plugin, rec = _build_plugin(tmp_path / "fwd", local_engine=engine)
+    img_path = tmp_path / "src_models.png"
+    img_path.write_bytes(_make_png_bytes())
+    ev = FakeEvent(messages=[Image.fromFileSystem(img_path)], sender_id="u_models")
+
+    res = await plugin.process_l2d_command(ev, "local")
+    assert res[0].kind == "chain"
+    assert len(rec.calls) == 1
+    assert rec.calls[0]["options"].models_dir == custom_models

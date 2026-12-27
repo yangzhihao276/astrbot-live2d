@@ -27,6 +27,7 @@ Caddyfile.local
 
 # Runtime data, temp files & generated outputs
 data/
+models/
 tmp/
 outputs/
 logs/

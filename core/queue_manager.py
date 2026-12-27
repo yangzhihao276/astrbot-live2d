@@ -517,6 +517,7 @@ class QueueManager:
             motion_strength=self.config.local_motion_strength,
             enable_atmosphere=self.config.local_enable_atmosphere,
             ffmpeg_threads=self.config.ffmpeg_threads,
+            models_dir=getattr(self._local_engine, "models_dir", None),
         )
 
         async with self._local_semaphore:

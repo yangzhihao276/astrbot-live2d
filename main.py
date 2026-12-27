@@ -29,6 +29,7 @@ from urllib.request import url2pathname
 import aiohttp
 
 if __package__:
+    from .core.anime_detector import resolve_models_dir
     from .core.config import PluginConfig
     from .core.local_engine import Local25DEngine, LocalRenderOptions
     from .core.media_utils import (
@@ -50,6 +51,7 @@ if __package__:
     )
     from .core.worker_server import WorkerHttpServer
 else:
+    from core.anime_detector import resolve_models_dir
     from core.config import PluginConfig
     from core.local_engine import Local25DEngine, LocalRenderOptions
     from core.media_utils import (
@@ -470,6 +472,7 @@ class Live2DPlugin(Star):
             max_image_side=self.plugin_config.max_image_side,
             ffmpeg_threads=self.plugin_config.ffmpeg_threads,
         )
+        self._models_dir = self._storage_dir / "models"
         self.local_engine = (
             local_engine
             if local_engine is not None
@@ -481,8 +484,13 @@ class Live2DPlugin(Star):
                     motion_strength=self.plugin_config.local_motion_strength,
                     enable_atmosphere=self.plugin_config.local_enable_atmosphere,
                     ffmpeg_threads=self.plugin_config.ffmpeg_threads,
+                    models_dir=self._models_dir,
                 ),
             )
+        )
+        astrbot_logger.info(
+            "Local 2.5D engine initialized (anime_models_ready=%s).",
+            resolve_models_dir(self._models_dir) is not None,
         )
         self.queue_manager = QueueManager(
             self.plugin_config,

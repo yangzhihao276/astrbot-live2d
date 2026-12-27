@@ -670,3 +670,255 @@ async def test_queue_manager_fallback_integration_with_real_local_engine(tmp_pat
     assert Path(result.file_path).is_file()
     assert len(recorder.calls) == 1
     assert recorder.calls[0]["frame_count"] == 72
+
+
+def test_local_render_options_models_dir_validation(tmp_path: Path) -> None:
+    assert LocalRenderOptions(models_dir=None).models_dir is None
+    assert LocalRenderOptions(models_dir=str(tmp_path)).models_dir == str(tmp_path)
+    assert LocalRenderOptions(models_dir=tmp_path).models_dir == tmp_path
+    with pytest.raises(ValueError, match="models_dir"):
+        LocalRenderOptions(models_dir=12345)  # type: ignore[arg-type]
+
+
+def _save_anime_with_bangs_sample(path: Path, width: int = 360, height: int = 360) -> Path:
+    """构造带银发前刘海遮挡上眼角、暖深睫毛与晶瞳的合成二次元立绘。"""
+    canvas = np.full((height, width, 3), (38, 42, 66), dtype=np.uint8)
+    # 头发背景与肩部
+    cv2.ellipse(canvas, (180, 325), (120, 90), 0, 0, 360, (70, 90, 145), -1)
+    cv2.ellipse(canvas, (180, 155), (102, 122), 0, 0, 360, (208, 214, 228), -1)
+    # 温暖肤色脸部
+    cv2.ellipse(canvas, (180, 165), (72, 82), 0, 0, 360, (248, 224, 206), -1)
+    # 清晰双眼：左眼 (148, 154)，右眼 (212, 154)
+    for ex in (148, 212):
+        # 眼白
+        cv2.ellipse(canvas, (ex, 154), (20, 14), 0, 0, 360, (250, 248, 250), -1)
+        # 晶瞳
+        cv2.circle(canvas, (ex, 156), 10, (58, 92, 168), -1)
+        cv2.circle(canvas, (ex, 156), 5, (28, 38, 86), -1)
+        cv2.circle(canvas, (ex - 4, 151), 3, (255, 255, 255), -1)
+        # 暖深酒棕上睫毛弧线
+        cv2.ellipse(canvas, (ex, 150), (21, 9), 0, 190, 350, (68, 38, 40), 4)
+    # 从上方边缘垂入左眼左上部的银色前刘海（必须受 Z=+10 保护）
+    bangs_poly = np.array(
+        [[110, 60], [160, 60], [150, 148], [136, 158], [128, 146]], dtype=np.int32
+    )
+    cv2.fillPoly(canvas, [bangs_poly], (212, 218, 232))
+    # 右侧头顶发冠银发
+    crown_poly = np.array([[160, 60], [260, 60], [248, 125], [166, 120]], dtype=np.int32)
+    cv2.fillPoly(canvas, [crown_poly], (210, 216, 230))
+    # 嘴角
+    cv2.ellipse(canvas, (180, 206), (12, 4), 0, 0, 180, (165, 92, 95), 2)
+    Image.fromarray(canvas).save(path, format="PNG")
+    return path
+
+
+def _make_mock_anime_det(*, occluded_left: bool = False) -> Any:
+    from core.anime_detector import AnimeBox, AnimeDetectionResult, AnimeEyeDetection
+
+    face = AnimeBox(108.0, 82.0, 252.0, 248.0, 0.96)
+    left_eye = AnimeEyeDetection(
+        box=AnimeBox(128.0, 140.0, 168.0, 168.0, 0.93),
+        occluded=occluded_left,
+    )
+    right_eye = AnimeEyeDetection(
+        box=AnimeBox(192.0, 140.0, 232.0, 168.0, 0.94),
+        occluded=False,
+    )
+    return AnimeDetectionResult(
+        face=face,
+        eyes=(left_eye, right_eye),
+        theta_rad=0.0,
+        eye_mode="two_eye_occluded" if occluded_left else "two_eye",
+    )
+
+
+@pytest.mark.parametrize(
+    "motion",
+    [
+        MotionPreset.IDLE,
+        MotionPreset.BLINK,
+        MotionPreset.SMILE,
+        MotionPreset.NOD,
+        MotionPreset.WINK,
+    ],
+)
+def test_anime_v351_presets_jacobian_oob_and_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    motion: MotionPreset,
+) -> None:
+    import core.local_engine as le
+
+    src = _save_anime_with_bangs_sample(tmp_path / "anime_v351.png")
+    monkeypatch.setattr(le, "detect_anime_face_and_eyes", lambda *_a, **_kw: _make_mock_anime_det())
+
+    for strength, min_det_req in ((1.0, 0.80), (2.0, 0.50)):
+        opts = LocalRenderOptions(
+            fps=24,
+            duration_sec=3.0,
+            motion_strength=strength,
+            enable_atmosphere=False,
+        )
+        state = _prepare_render_state(src, motion, opts)
+        assert state.anime_mode is True
+        assert len(state.eye_rigs) == 2
+
+        min_det = float("inf")
+        max_oob = 0
+        for frame_idx in range(state.total_frames):
+            _compute_frame_maps(state, frame_idx)
+            dmx_dy, dmx_dx = np.gradient(state.map_x)
+            dmy_dy, dmy_dx = np.gradient(state.map_y)
+            det = dmx_dx * dmy_dy - dmx_dy * dmy_dx
+            min_det = min(min_det, float(det.min()))
+            oob_x = np.count_nonzero((state.map_x < 0.0) | (state.map_x > state.width - 1.0))
+            oob_y = np.count_nonzero((state.map_y < 0.0) | (state.map_y > state.height - 1.0))
+            max_oob = max(max_oob, int(oob_x + oob_y))
+
+        assert min_det >= min_det_req, (
+            f"motion={motion.value}, strength={strength}: min_det={min_det:.4f} < {min_det_req}"
+        )
+        # Verify coordinates stay within bounds before clamping at default strength
+        if strength <= 1.0:
+            assert max_oob == 0, (
+                f"motion={motion.value}, strength={strength}: unexpected max_oob={max_oob}"
+            )
+
+
+def test_anime_v351_blink_preserves_bangs_and_wink_isolates_eye(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.local_engine as le
+
+    src = _save_anime_with_bangs_sample(tmp_path / "anime_blink.png")
+    monkeypatch.setattr(le, "detect_anime_face_and_eyes", lambda *_a, **_kw: _make_mock_anime_det())
+
+    opts = LocalRenderOptions(fps=24, duration_sec=3.0, enable_atmosphere=False)
+
+    # 1. IDLE blink closes eyes at frame 30 while preserving Z=+10 silver bangs
+    idle_state = _prepare_render_state(src, MotionPreset.IDLE, opts)
+    assert idle_state.work_src_rgb is not None
+    # Trigger source-space eye application for frame 30 (peak closure)
+    le._render_frame(idle_state, 30)
+    left_rig = idle_state.eye_rigs[0]
+    after_roi = idle_state.work_src_rgb[left_rig.y0 : left_rig.y1, left_rig.x0 : left_rig.x1]
+    before_roi = idle_state.image_rgb[left_rig.y0 : left_rig.y1, left_rig.x0 : left_rig.x1]
+    roi_diff = np.abs(after_roi.astype(np.float32) - before_roi.astype(np.float32)).mean(axis=2)
+
+    # Eye interior definitely changed
+    eye_center_mask = (np.abs(left_rig.un) < 0.65) & (left_rig.vn > -0.1) & (left_rig.vn < 0.65)
+    assert float(np.mean(roi_diff[eye_center_mask])) > 12.0
+
+    # Detected Z=+10 bangs pixels inside left eye's own region stay strictly preserved
+    bangs_opaque = (
+        (left_rig.bangs_fg_mask > 0.99)
+        & (np.abs(left_rig.un) <= 1.25)
+        & (left_rig.vn <= 0.65)
+    )
+    bangs_core = (
+        (left_rig.bangs_fg_mask > 0.90)
+        & (np.abs(left_rig.un) <= 1.25)
+        & (left_rig.vn <= 0.65)
+    )
+    assert bool(np.any(bangs_opaque))
+    assert float(np.max(roi_diff[bangs_opaque])) < 1.0
+    assert float(np.mean(roi_diff[bangs_core])) < 0.2
+
+    # 2. WINK modifies only right eye; left eye source ROI remains strictly untouched
+    wink_state = _prepare_render_state(src, MotionPreset.WINK, opts)
+    assert wink_state.work_src_rgb is not None
+    le._render_frame(wink_state, 26)  # peak wink closure
+    l_rig, r_rig = wink_state.eye_rigs[0], wink_state.eye_rigs[1]
+    l_diff = np.abs(
+        wink_state.work_src_rgb[l_rig.y0 : l_rig.y1, l_rig.x0 : l_rig.x1].astype(np.float32)
+        - wink_state.image_rgb[l_rig.y0 : l_rig.y1, l_rig.x0 : l_rig.x1].astype(np.float32)
+    )
+    r_diff = np.abs(
+        wink_state.work_src_rgb[r_rig.y0 : r_rig.y1, r_rig.x0 : r_rig.x1].astype(np.float32)
+        - wink_state.image_rgb[r_rig.y0 : r_rig.y1, r_rig.x0 : r_rig.x1].astype(np.float32)
+    )
+    l_own_mask = (np.abs(l_rig.un) <= 1.25) & (np.abs(l_rig.vn) <= 1.25)
+    assert float(l_diff[l_own_mask].max()) == 0.0
+    assert float(r_diff.mean()) > 1.5
+
+
+def test_anime_v351_occluded_eye_skipped_and_atmosphere_toggle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.local_engine as le
+
+    src = _save_anime_with_bangs_sample(tmp_path / "anime_occ.png")
+    monkeypatch.setattr(
+        le,
+        "detect_anime_face_and_eyes",
+        lambda *_a, **_kw: _make_mock_anime_det(occluded_left=True),
+    )
+
+    state_on = _prepare_render_state(
+        src, MotionPreset.IDLE, LocalRenderOptions(enable_atmosphere=True)
+    )
+    state_off = _prepare_render_state(
+        src, MotionPreset.IDLE, LocalRenderOptions(enable_atmosphere=False)
+    )
+    assert len(state_on.eye_rigs) == 1
+    assert state_on.eye_rigs[0].is_right is True
+
+    frame_on = le._render_frame(state_on, 24)
+    frame_off = le._render_frame(state_off, 24)
+    assert _mean_abs_diff(frame_on, frame_off) > 0.25
+
+
+def test_anime_v351_full_closure_no_exposed_pupil_or_double_lash(tmp_path: Path) -> None:
+    """回归：cl=1.0 时亮青色瞳孔 100% 闭合无外露，且原画上睫毛精确落于 v_arc（零双睫毛）。"""
+    import core.local_engine as le
+    from core.anime_detector import AnimeBox
+
+    canvas = np.full((220, 260, 3), (246, 220, 202), dtype=np.uint8)
+    # 黑色背景边框提供不同色距以避免误把肤色当头发
+    canvas[:24, :] = (50, 56, 78)
+    ex, ey = 130, 110
+    # 白色眼白 + 极高对比亮青蓝色瞳孔 + 深棕上睫毛弧线
+    cv2.ellipse(canvas, (ex, ey), (32, 22), 0, 0, 360, (252, 252, 254), -1)
+    cv2.circle(canvas, (ex, ey + 2), 16, (20, 220, 245), -1)
+    cv2.ellipse(canvas, (ex, ey - 12), (33, 8), 0, 190, 350, (42, 24, 26), 5)
+
+    eye_box = AnimeBox(float(ex - 34), float(ey - 22), float(ex + 34), float(ey + 22), 0.96)
+    hair_lab_centers = (
+        np.array([65.0, 128.0, 116.0], dtype=np.float32),
+        np.array([68.0, 128.0, 116.0], dtype=np.float32),
+    )
+    rig = le._calibrate_eye_rig(
+        canvas,
+        eye_box,
+        is_right=True,
+        u_right=(1.0, 0.0),
+        n_down=(0.0, 1.0),
+        hair_lab_centers=hair_lab_centers,
+        d_eye=118.0,
+        eye_count=2,
+        face_w=190.0,
+        theta_rad=0.0,
+    )
+    assert rig is not None
+
+    out_rgb = canvas.copy()
+    le._apply_eye_on_u8(out_rgb, rig, 1.0, is_wink=False)
+    roi = out_rgb[rig.y0 : rig.y1, rig.x0 : rig.x1].astype(np.float32)
+
+    # 1. 原瞳孔正下方区域 (vn in [0.1, 0.55], |un| < 0.7) 不得再有亮青蓝色残留
+    below_pupil = (np.abs(rig.un) < 0.70) & (rig.vn >= 0.10) & (rig.vn <= 0.55)
+    assert bool(np.any(below_pupil))
+    cyan_excess = roi[:, :, 2] - roi[:, :, 0]  # B - R (青蓝远大于暖肤色)
+    assert float(np.max(cyan_excess[below_pupil])) < 10.0, (
+        f"Exposed cyan pupil detected at cl=1.0: max(B-R)={float(np.max(cyan_excess[below_pupil]))}"
+    )
+
+    # 2. 中央列 (|un| < 0.25) 最暗睫毛像素必须精确落在闭合线 v_meet=0.42 附近（无上移双睫毛）
+    lum = 0.299 * roi[:, :, 0] + 0.587 * roi[:, :, 1] + 0.114 * roi[:, :, 2]
+    mid_col = (np.abs(rig.un) < 0.25) & (rig.vn >= -0.95) & (rig.vn <= 0.95)
+    dark_vn = rig.vn[mid_col][lum[mid_col] < 120.0]
+    assert dark_vn.size >= 1
+    assert 0.22 <= float(np.mean(dark_vn)) <= 0.62
+    assert float(np.std(dark_vn)) < 0.18, f"Possible double eyelash detected: std={np.std(dark_vn)}"
