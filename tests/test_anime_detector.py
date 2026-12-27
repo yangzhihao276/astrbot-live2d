@@ -339,3 +339,39 @@ def test_strip_yolov8_onnx_head_checks_invalid_model(tmp_path: Path) -> None:
     bad.write_bytes(ad._encode_tag(1, 0) + ad._encode_varint(8))
     with pytest.raises(ValueError, match="missing graph"):
         strip_yolov8_onnx_head(bad, tmp_path / "out.onnx")
+
+
+def test_load_onnx_net_passes_uint8_ndarray_buffer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b"\x08\x08\x12\x04onnx"
+    tmp_onnx = tmp_path / "中文路径_model.onnx"
+    tmp_onnx.write_bytes(payload)
+
+    seen_args: list[object] = []
+    backend_calls: list[int] = []
+    target_calls: list[int] = []
+
+    class FakeNet:
+        def setPreferableBackend(self, backend: int) -> None:  # noqa: N802
+            backend_calls.append(backend)
+
+        def setPreferableTarget(self, target: int) -> None:  # noqa: N802
+            target_calls.append(target)
+
+    def fake_read_net(arg: object) -> FakeNet:
+        seen_args.append(arg)
+        return FakeNet()
+
+    monkeypatch.setattr(cv2.dnn, "readNetFromONNX", fake_read_net)
+    net = ad._load_onnx_net(tmp_onnx)
+    assert isinstance(net, FakeNet)
+    assert len(seen_args) == 1
+    buf = seen_args[0]
+    assert not isinstance(buf, bytes)
+    assert isinstance(buf, np.ndarray)
+    assert buf.dtype == np.uint8
+    assert buf.tobytes() == payload
+    assert backend_calls == [cv2.dnn.DNN_BACKEND_OPENCV]
+    assert target_calls == [cv2.dnn.DNN_TARGET_CPU]

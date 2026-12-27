@@ -283,10 +283,10 @@ def _nms_boxes(
 
 
 def _load_onnx_net(model_path: Path) -> cv2.dnn.Net:
-    """Unicode 路径安全地通过内存 buffer 加载 ONNX 模型并绑定 CPU 后端。"""
-    raw_bytes = model_path.read_bytes()
+    """Unicode 路径安全地通过 uint8 NumPy buffer 加载 ONNX 模型并绑定 CPU 后端。"""
+    buf = np.frombuffer(model_path.read_bytes(), dtype=np.uint8)
     try:
-        net = cv2.dnn.readNetFromONNX(raw_bytes)
+        net = cv2.dnn.readNetFromONNX(buf)
     except (TypeError, cv2.error):
         net = cv2.dnn.readNetFromONNX(str(model_path))
     net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
